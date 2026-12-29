@@ -1006,13 +1006,13 @@ test "build writes at most 8192 bytes between the scheme and the comma" {
 }
 
 test "build does not look at a parameter after 8192 bytes" {
-    // `data:` counts here.
+    // `;base64` counts.
     for len in 8180u64..=8195 {
-        let want: BuildError = if len + 5 > 8192 { .MediaTypeTooLong } else { .InvalidParamName(0) }
+        let want: BuildError = if len + 7 > 8192 { .MediaTypeTooLong } else { .InvalidParamName(0) }
         assert (try build(text_of_len(len, "a/", "b", ""), b"", [Param { name: "", value: "1" }])).err() == .Some(want)
 
         let long = Param { name: "x", value: text_of_len(len - 6, "", "v", "") }
-        let want: BuildError = if len + 5 > 8192 { .MediaTypeTooLong } else { .DuplicateParam(1) }
+        let want: BuildError = if len + 7 > 8192 { .MediaTypeTooLong } else { .DuplicateParam(1) }
         assert (try build("a/b", b"", [long, Param { name: "X", value: "1" }])).err() == .Some(want)
     }
 }
