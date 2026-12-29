@@ -1,0 +1,762 @@
+/// A slow second version of `parse` and `build`, and the tests that compare them.
+///
+/// The model follows the steps of the WHATWG standards one by one. It uses nothing from the library
+/// except its types.
+namespace bdata_uri
+
+// The model of `parse`
+
+/// A byte, and the offset in the URL of the character that it comes from.
+@derive(Copy)
+priv struct Byte {
+    value: u8
+    at: u64
+}
+
+priv fn model_parse(url: str) -> Content fails { ParseError } {
+    // URL: strip C0 controls and spaces at both ends, then remove all tabs and line breaks.
+    let start: u64 = 0
+    let end = url.len()
+    while start < end && url.byte(start) <= 0x20 { start += 1 }
+    while end > start && url.byte(end - 1) <= 0x20 { end -= 1 }
+    let chars: Vec<Byte> = []
+    for at in start..end {
+        let value = url.byte(at)
+        if value != 0x09 && value != 0x0a && value != 0x0d { chars.push(Byte { value, at }) }
+    }
+
+    if chars.len() < 5 || lower(text_of(chars[..5])) != "data:" { fail .NotDataUrl }
+    let hash = index_of(chars, '#')
+    if hash < chars.len() { end = chars[hash].at }
+
+    // Fetch: everything between the scheme and the fragment, split at the first comma.
+    let input = url_serialize(chars, 5, hash)
+    let comma = index_of(input, ',')
+    if comma == input.len() { fail .MissingComma }
+    // Not in the standard: the limit, in bytes of the URL as it was given.
+    if input[comma].at - (chars[4].at + 1) > 8192 { fail .MediaTypeTooLong }
+    let mime = strip_spaces(text_of(input[..comma]))
+    let body = percent_decode_all(input[comma + 1..])
+    let bytes: Vec<u8> = []
+    if without_marker(mime) is .Some(rest) {
+        bytes = forgiving_base64(body, end)?
+        mime = rest.clone()
+    } else {
+        for b in body { bytes.push(b.value) }
+    }
+    if mime.starts_with(";") { mime = "text/plain$mime" }
+    let (media_type, params) = parse_mime(mime) ?? ("text/plain", [Param { name: "charset", value: "US-ASCII" }])
+    Content { media_type, params, body: bytes }
+}
+
+/// The path and the query, with the escapes of the opaque path state and the query state.
+priv fn url_serialize(chars: [Byte], from: u64, to: u64) -> Vec<Byte> {
+    let out: Vec<Byte> = []
+    let in_query = false
+    for i in from..to {
+        let c = chars[i]
+        let before_delimiter = i + 1 < chars.len() && (chars[i + 1].value == '?' || chars[i + 1].value == '#')
+        let c0_control_set = c.value < 0x20 || c.value > 0x7e
+        let query_set = c0_control_set || has(" \"#<>", c.value)
+        if (in_query && query_set) || (!in_query && c0_control_set) || (!in_query && c.value == ' ' && before_delimiter) {
+            let digits = "0123456789ABCDEF"
+            out.push(Byte { value: '%', at: c.at })
+            out.push(Byte { value: digits.byte((c.value / 16).to_u64()), at: c.at })
+            out.push(Byte { value: digits.byte((c.value % 16).to_u64()), at: c.at })
+        } else {
+            out.push(c)
+        }
+        if c.value == '?' { in_query = true }
+    }
+    out
+}
+
+/// An escape takes the offset of its `%`.
+priv fn percent_decode_all(input: [Byte]) -> Vec<Byte> {
+    let out: Vec<Byte> = []
+    let i: u64 = 0
+    while i < input.len() {
+        if input[i].value == '%' && i + 2 < input.len() && hex(input[i + 1].value) < 16 && hex(input[i + 2].value) < 16 {
+            out.push(Byte { value: hex(input[i + 1].value) * 16 + hex(input[i + 2].value), at: input[i].at })
+            i += 3
+        } else {
+            out.push(input[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// `mime` without `;base64` at its end, or `.None` if it does not end with that.
+priv fn without_marker(mime: str) -> Option<str> {
+    if mime.len() < 6 || lower(mime[mime.len() - 6..].clone()) != "base64" { return .None }
+    let end = mime.len() - 6
+    while end > 0 && mime.byte(end - 1) == ' ' { end -= 1 }
+    if end == 0 || mime.byte(end - 1) != ';' { return .None }
+    .Some(mime[..end - 1].clone())
+}
+
+/// Infra, "forgiving-base64 decode". `end` is the offset of the end of the body.
+priv fn forgiving_base64(body: Vec<Byte>, end: u64) -> Vec<u8> fails { ParseError } {
+    let data: Vec<Byte> = []
+    for b in body {
+        if !has("\t\n\u{c}\r ", b.value) { data.push(b) }
+    }
+    if data.len() % 4 == 0 {
+        let padding: u64 = 0
+        while padding < 2 && padding < data.len() && data[data.len() - 1 - padding].value == '=' { padding += 1 }
+        data.truncate(data.len() - padding)
+    }
+    let bits: Vec<bool> = []
+    for b in data {
+        let number = place(BASE64, b.value)
+        if number == 64 { fail .InvalidBase64(b.at) }
+        for weight in [32u64, 16, 8, 4, 2, 1] { bits.push(number / weight % 2 == 1) }
+    }
+    if data.len() % 4 == 1 { fail .InvalidBase64(end) }
+    let out: Vec<u8> = []
+    for i in 0..bits.len() / 8 { out.push(byte_of(bits, i * 8)) }
+    out
+}
+
+/// MIME Sniffing, "parse a MIME type". It gets only ASCII, so every value has allowed characters.
+priv fn parse_mime(input: str) -> Option<(str, Vec<Param>)> {
+    let text = strip_spaces(input)
+    let at: u64 = 0
+    let kind = take_until(text, mut at, "/")
+    if !only(kind, HTTP_TOKEN) || at == text.len() { return .None }
+    at += 1
+    let subtype = strip_end(take_until(text, mut at, ";"))
+    if !only(subtype, HTTP_TOKEN) { return .None }
+    let params: Vec<Param> = []
+    while at < text.len() {
+        at += 1
+        while at < text.len() && text.byte(at) == ' ' { at += 1 }
+        let name = lower(take_until(text, mut at, ";="))
+        if at == text.len() { break }
+        if text.byte(at) == ';' { continue }
+        at += 1
+        if at == text.len() { break }
+        let value = ""
+        if text.byte(at) == '"' {
+            value = take_quoted(text, mut at)
+            let _ = take_until(text, mut at, ";")
+        } else {
+            value = strip_end(take_until(text, mut at, ";"))
+            if value == "" { continue }
+        }
+        let known = false
+        for param in params { known = known || param.name == name }
+        if only(name, HTTP_TOKEN) && !known { params.push(Param { name, value }) }
+    }
+    .Some(("${lower(kind)}/${lower(subtype)}", params))
+}
+
+/// Fetch, "collect an HTTP quoted string", with extract-value.
+priv fn take_quoted(text: str, mut at: u64) -> str {
+    let value = ""
+    at += 1
+    while true {
+        value.push(take_until(text, mut at, "\"\\"))
+        if at == text.len() { break }
+        let quote_or_backslash = text.byte(at)
+        at += 1
+        if quote_or_backslash == '"' { break }
+        if at == text.len() {
+            value.push("\\")
+            break
+        }
+        value.push(text[at..at + 1])
+        at += 1
+    }
+    value
+}
+
+/// MIME Sniffing, "serialize a MIME type".
+priv fn model_content_type(c: Content) -> str {
+    let out = c.media_type.clone()
+    for param in c.params {
+        let value = param.value.clone()
+        if !only(value, HTTP_TOKEN) {
+            value = "\""
+            for i in 0..param.value.len() {
+                if has("\"\\", param.value.byte(i)) { value.push("\\") }
+                value.push(param.value[i..i + 1])
+            }
+            value.push("\"")
+        }
+        out.push(";${param.name}=$value")
+    }
+    out
+}
+
+// The model of `build`
+
+/// The characters that `build` allows, from the README.
+priv const URL_TOKEN: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!$%&'*+-.^_`|~"
+
+/// The error for a parameter that `build` refuses.
+priv fn param_error(index: u64) -> BuildError { .InvalidParam { index } }
+
+priv fn model_build(media_type: str, body: [u8], params: [Param]) -> str fails { BuildError } {
+    let at: u64 = 0
+    let kind = take_until(media_type, mut at, "/")
+    if at == media_type.len() || !only(kind, URL_TOKEN) || !only(media_type[at + 1..].clone(), URL_TOKEN) {
+        fail .InvalidMediaType
+    }
+    let head = lower(media_type)
+    let names: Vec<str> = []
+    for i in 0..params.len() {
+        let name = lower(params[i].name)
+        let value = params[i].value.clone()
+        if !only(name, URL_TOKEN) || !only(value, URL_TOKEN) || names.contains(name) { fail param_error(i) }
+        head.push(";$name=$value")
+        names.push(name)
+    }
+    head.push(";base64")
+    if head.len() > 8192 { fail .MediaTypeTooLong }
+    "data:$head,${model_base64(body)}"
+}
+
+/// RFC 4648, section 4.
+priv fn model_base64(body: [u8]) -> str {
+    let bits: Vec<bool> = []
+    for b in body {
+        for weight in [128u8, 64, 32, 16, 8, 4, 2, 1] { bits.push(b / weight % 2 == 1) }
+    }
+    while bits.len() % 6 != 0 { bits.push(false) }
+    let out = ""
+    for i in 0..bits.len() / 6 {
+        let number: u64 = 0
+        for j in 0..6 { number = number * 2 + (if bits[i * 6 + j] { 1 } else { 0 }) }
+        out.push(BASE64[number..number + 1])
+    }
+    while out.len() % 4 != 0 { out.push("=") }
+    out
+}
+
+// Helpers of the models
+
+priv const HTTP_TOKEN: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~"
+priv const BASE64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// The place of `b` in `set`, or the length of `set`.
+priv fn place(set: str, b: u8) -> u64 {
+    let i: u64 = 0
+    while i < set.len() && set.byte(i) != b { i += 1 }
+    i
+}
+
+priv fn has(set: str, b: u8) -> bool { place(set, b) < set.len() }
+
+/// Whether `text` is not empty and has only characters of `set`.
+priv fn only(text: str, set: str) -> bool {
+    for i in 0..text.len() {
+        if !has(set, text.byte(i)) { return false }
+    }
+    text.len() > 0
+}
+
+/// The value of a hex digit, or 16.
+priv fn hex(b: u8) -> u8 {
+    let i = place("0123456789abcdefABCDEF", b)
+    if i == 22 { 16 } else if i >= 16 { (i - 6).to_u8() } else { i.to_u8() }
+}
+
+priv fn byte_of(bits: [bool], from: u64) -> u8 {
+    let out: u8 = 0
+    for i in 0..8 { out = out * 2 + (if bits[from + i] { 1 } else { 0 }) }
+    out
+}
+
+priv fn index_of(chars: [Byte], b: u8) -> u64 {
+    let i: u64 = 0
+    while i < chars.len() && chars[i].value != b { i += 1 }
+    i
+}
+
+priv fn text_of(chars: [Byte]) -> str {
+    let bytes: Vec<u8> = []
+    for c in chars { bytes.push(c.value) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn lower(text: str) -> str {
+    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push(if has(upper, b) { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn strip_end(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == ' ' { end -= 1 }
+    text[..end].clone()
+}
+
+priv fn strip_spaces(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) == ' ' { start += 1 }
+    strip_end(text[start..].clone())
+}
+
+/// The text from `at` up to one of `stops`. Moves `at` there.
+priv fn take_until(text: str, mut at: u64, stops: str) -> str {
+    let start = at
+    while at < text.len() && !has(stops, text.byte(at)) { at += 1 }
+    text[start..at].clone()
+}
+
+// Comparing `parse` with the model
+
+/// The result with its content type, so that both are compared.
+priv fn parsed(url: str) -> Result<(Content, str), ParseError> {
+    match move (try parse(url)) {
+        .Ok(c) => {
+            let content_type = c.content_type()
+            .Ok((c, content_type))
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn expected(url: str) -> Result<(Content, str), ParseError> {
+    match move (try model_parse(url)) {
+        .Ok(c) => {
+            let content_type = model_content_type(c)
+            .Ok((c, content_type))
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn assert_like_model(url: str) needs { std.test.Asserts } {
+    let got = parsed(url)
+    let want = expected(url)
+    if got != want { std.test.fail_msg("${std.text.fmt_quoted(url)}: got $got, want $want") }
+}
+
+/// All texts of up to `max` of the `parts`, in every order.
+priv fn all_runs(parts: [str], max: u64) -> Vec<str> {
+    let out: Vec<str> = [""]
+    let from: u64 = 0
+    for _ in 0..max {
+        let to = out.len()
+        for i in from..to {
+            for part in parts { out.push("${out[i]}$part") }
+        }
+        from = to
+    }
+    out
+}
+
+/// Every ASCII character, characters of 2 to 4 bytes, and texts with a meaning in a URL.
+priv fn nasty_parts() -> Vec<str> {
+    let out: Vec<str> = ["é", "€", "𝄞", "e\u{301}", "\r\n", "%4", "%2C", ";base64", "\\\""]
+    for c in 0u8..128 { out.push(std.text.from_utf8_lossy([c])) }
+    out
+}
+
+test "any character at any place" {
+    let urls = [
+        " data:a/b;x=\"y\\z\" ; base64 ,aG%6B= ",
+        "data:;x=1;X=2,%41 b?c#d",
+        "DATA: a/b;x= y ?z,w",
+        "data:/a,b",
+    ]
+    for url in urls {
+        for at in 0..url.len() + 1 {
+            for part in nasty_parts() {
+                assert_like_model("${url[..at]}$part${url[at..]}")
+                if at < url.len() { assert_like_model("${url[..at]}$part${url[at + 1..]}") }
+            }
+        }
+    }
+}
+
+test "all short starts" {
+    for start in all_runs([" ", "\n", "\0", "data", "DATA:", ":", "/", "#", "?", ","], 5) { assert_like_model(start) }
+}
+
+test "all short media types" {
+    for media_type in all_runs(["a", "B", "/", " ", ";", "?", "%", "é"], 5) { assert_like_model("data:$media_type,x") }
+}
+
+test "all short parameter lists" {
+    for params in all_runs(["a", "=", ";", "\"", "\\", " ", "?"], 5) { assert_like_model("data:a/b;$params,x") }
+    for params in all_runs([";a=", ";A=", "1", "b=2", " ", "\"", ";("], 5) { assert_like_model("data:a/b$params,x") }
+}
+
+test "all short endings of the media type" {
+    for ending in all_runs([";", " ", "base64", "BaSe64", "=", "\"", "?", "\n"], 5) {
+        assert_like_model("data:a/b;x$ending,aGk=")
+    }
+}
+
+test "all short base64 bodies" {
+    for body in all_runs(["a", "=", "!", " ", "%3D"], 6) { assert_like_model("data:;base64,$body") }
+    for body in all_runs(["aGkh", "h", "=", "-", "%0A", "é", "\t"], 5) { assert_like_model("data:;base64,$body#") }
+}
+
+test "all short percent escapes" {
+    for text in all_runs(["%", "4", "f", "g", "\n", " ", "?"], 5) { assert_like_model("data:,$text") }
+    for text in all_runs(["%", "6", "1", "\r", "G", "\u{1}"], 5) { assert_like_model("data:;base64,$text#") }
+}
+
+test "one odd part at any place of a long body" {
+    let text = std.text.repeat("aGkhbG9u", 9)
+    for len in 64u64..=68 {
+        for at in 0..len + 1 {
+            for part in ["!", "=", "==", " ", "\n", "-", "%", "%41", "%3D", "%0A", "é", "%C3", "\0", "#", "?", ","] {
+                let body = "${text[..at]}$part${text[at..len]}"
+                assert_like_model("data:,$body")
+                assert_like_model("data:;base64,$body")
+            }
+        }
+    }
+}
+
+test "every byte as an escape" {
+    for b in 0u8..=255 {
+        let escape = "%${std.text.fmt_hex_u64(b.to_u64(), 2)}"
+        assert parse("data:,$escape")?.body == [b]
+        assert_like_model("data:;base64,a${escape}kh")
+        assert_like_model("data:;base64,aGk$escape")
+    }
+}
+
+/// `prefix`, then `unit` as often as it fits, then `suffix`, with exactly `len` bytes.
+priv fn text_of_len(len: u64, prefix: str, unit: str, suffix: str) -> str {
+    let room = len - prefix.len() - suffix.len()
+    let units = std.text.repeat(unit, room / unit.len())
+    "$prefix$units${std.text.repeat("v", room % unit.len())}$suffix"
+}
+
+test "at most 8192 bytes can be between the scheme and the comma" {
+    for len in 8191..=8193 {
+        for head in [
+            text_of_len(len, "a/", "b", ""),
+            text_of_len(len, "a/b;x=", "v", ""),
+            text_of_len(len, "a/b;x=", "v", ";base64"),
+            text_of_len(len, "a/b;x=", "v\r\n", ""),
+            text_of_len(len, "\n", " ", "a/b"),
+            // Counted in bytes, not in characters or escapes.
+            text_of_len(len, "a/b;x=", "é", ""),
+            text_of_len(len, "a/b;x=", "𝄞", " ;base64 \t"),
+            text_of_len(len, "", ";x=1", ""),
+        ] {
+            assert head.len() == len
+            let url = "data:$head,aGk="
+            assert_like_model(url)
+            std.test.assert_eq("$len bytes", parsed(url).err(), if len > 8192 { .Some(.MediaTypeTooLong) } else { .None })
+        }
+    }
+}
+
+test "the limit counts nothing else" {
+    let long = std.text.repeat("aGkh", 3000)
+    let spaces = std.text.repeat(" ", 9000)
+    assert parse("${spaces}data:,$long$spaces")?.body.len() == 12_000
+    assert parse("data:;base64,$long#$long")?.body.len() == 9000
+    assert (try parse("data:$long")).err() == .Some(.MissingComma)
+    assert (try parse("data:$long#,")).err() == .Some(.MissingComma)
+}
+
+// URLs built from parts
+
+priv fn any_of(mut t: std.Tape, parts: [str]) -> str { parts[t.pick(parts.len())].clone() }
+
+priv fn any_run(mut t: std.Tape, max: u64, parts: [str]) -> str {
+    let out = ""
+    for _ in 0..t.pick(max + 1) { out.push(any_of(mut t, parts)) }
+    out
+}
+
+priv fn any_param(mut t: std.Tape) -> str {
+    let name = any_of(mut t, ["a", "A", "charset", "b*", "", "é", "a b", "base64", "\""])
+    let value = any_of(mut t, [
+        "1", "UTF-8", "", " ", " y ", "a b", "a=b", "é", "\"", "\"\"", "\"p;q\"", "\"p\\\"q\\\\\"z", "\"open", "\"open\\",
+        "\"q\"r=1", "%2C", "?", "\"<?>\"", "\u{7f}", "\0",
+    ])
+    "${any_of(mut t, [";", ";", " ; ", ";;"])}$name${any_of(mut t, ["=", "=", "=", "", " = ", "=="])}$value"
+}
+
+/// The part between `data:` and the comma.
+priv fn any_head(mut t: std.Tape) -> str {
+    let out = any_of(mut t, [
+        "", "", "a/b", "a/b", "image/SVG+xml", " Text/Plain ", "text", "/", "a/", "/b", "a/b/c",
+        "a /b", "é/b", "a/b?c", "a/b%20",
+    ])
+    for _ in 0..t.pick(4) { out.push(any_param(mut t)) }
+    out.push(any_of(mut t, [
+        "", ";base64", ";base64", ";BASE64", " ; bAsE64 ", ";base64;", ";base64=1", "base64",
+        ";b ase64", ";base64?", "? ;base64",
+    ]))
+    out
+}
+
+/// Text that is close to base64, without `%`.
+priv fn any_base64(mut t: std.Tape) -> str {
+    let out = any_run(mut t, 4, ["aGkh", "aGkh", "+/09", "zZ A", "==", "!", "é", "-_"])
+    out.push(any_of(mut t, ["", "", "aA==", "aGk=", "aA", "aGk", "a", "aA=", "aGk==", "aGkh=", "=", "a==="]))
+    out
+}
+
+priv fn any_body(mut t: std.Tape) -> str {
+    if t.bool() { return any_base64(mut t) }
+    any_run(mut t, 8, [
+        "aGk", "x", ",", " ", "%", "%4", "%41", "%c3%A9", "%0a", "%3D", "%zz", "+", "?",
+        "é", "€", "𝄞", "\"", "\0", "\u{7f}",
+    ])
+}
+
+/// Tabs and line breaks between the characters of `url`.
+priv fn with_breaks(mut t: std.Tape, url: str) -> str {
+    let every = t.uint_span(1, 12)
+    let out = ""
+    for c in url.chars() {
+        if t.pick(every) == 0 { out.push(any_of(mut t, ["\n", "\t", "\r", "\r\n"])) }
+        out.push_scalar(c)
+    }
+    out
+}
+
+priv fn any_url(mut t: std.Tape) -> str {
+    let scheme = any_of(mut t, [
+        "data:", "data:", "data:", "data:", "DaTa:", "data: ", "data:/", "data", "data;", "dat\u{430}:", "xdata:",
+    ])
+    let comma = any_of(mut t, [",", ",", ",", ",", ",", ",", ",", "", "#,"])
+    let fragment = any_of(mut t, ["", "", "", "", "#", "#f,x", " #%41", "##é"])
+    let url = "$scheme${any_head(mut t)}$comma${any_body(mut t)}$fragment"
+    if t.bool() { url = with_breaks(mut t, url) }
+    "${any_of(mut t, ["", "", "", " ", "\0\u{1f}\n"])}$url${any_of(mut t, ["", "", "", " ", "\0\u{1f}\n"])}"
+}
+
+/// What a URL and its result are an example of.
+priv fn classes_of(url: str, result: Result<(Content, str), ParseError>) -> Vec<str> {
+    let out: Vec<str> = []
+    match result {
+        .Ok((c, content_type)) => {
+            out.push(if content_type == "text/plain;charset=US-ASCII" { "no media type" } else { "a media type" })
+            if c.params.len() > 1 { out.push("several parameters") }
+            if content_type.contains("\"") { out.push("a quoted value") }
+            if url.contains("%\n") || url.contains("%4\n") { out.push("a split escape") }
+            if url.contains("𝄞") { out.push("a character of 4 bytes") }
+            if url.contains("?") { out.push("a query") }
+        }
+        .Err(.NotDataUrl) => out.push("not a data URL"),
+        .Err(.MissingComma) => out.push("no comma"),
+        .Err(.MediaTypeTooLong) => {}
+        .Err(.InvalidBase64 { at }) => out.push(
+            if at == url.len() || url.byte(at) == '#' || url.byte(at) <= ' ' {
+                "a missing character"
+            } else if url.byte(at) == '=' {
+                "wrong padding"
+            } else {
+                "a wrong character"
+            }
+        ),
+    }
+    out
+}
+
+test "any URL" {
+    let reach = verify.ReachTracker.new()
+    let proof = verify.simulate_with("any URL", .{ seed: 2397, trials: 20_000 }, mut reach) { mut t, mut reach =>
+        let url = any_url(mut t)
+        let got = parsed(url)
+        let want = expected(url)
+        for class in classes_of(url, want) { reach.reachable(class) }
+        if got == want {
+            verify.Check.Pass
+        } else {
+            verify.Check.fail("parse", .Custom("differs"), "${std.text.fmt_quoted(url)}: got $got, want $want")
+        }
+    }
+    proof.assert_ok()
+    for class in [
+        "no media type", "a media type", "several parameters", "a quoted value", "a split escape", "a character of 4 bytes",
+        "a query", "not a data URL", "no comma", "a missing character", "wrong padding", "a wrong character",
+    ] {
+        let hits = if reach.site(class) is .Some(site) { site.hits } else { 0 }
+        std.test.assert_msg(hits >= 100, "$class: $hits")
+    }
+}
+
+// Changes of a URL that do not change the result
+
+/// `result` with the offset of an error moved by `delta`.
+priv fn moved(result: Result<(Content, str), ParseError>, delta: u64) -> Result<(Content, str), ParseError> {
+    match result {
+        .Err(.InvalidBase64 { at }) => .Err(.InvalidBase64(at + delta)),
+        _ => result.clone(),
+    }
+}
+
+/// `result` without the offset of an error.
+priv fn without_offset(result: Result<(Content, str), ParseError>) -> Result<(Content, str), ParseError> {
+    match result {
+        .Err(.InvalidBase64 { .. }) => .Err(.InvalidBase64(0)),
+        _ => result.clone(),
+    }
+}
+
+test "spaces and control characters around a URL only move the offset" {
+    verify.property(seed: 1, trials: 1000) { mut t =>
+        let url = any_url(mut t)
+        parsed("\0 \n$url \t\u{1f}") == moved(parsed(url), 3)
+    }
+}
+
+test "tabs and line breaks change nothing but the offset" {
+    verify.property(seed: 2, trials: 1000) { mut t =>
+        let url = any_url(mut t)
+        without_offset(parsed(with_breaks(mut t, url))) == without_offset(parsed(url))
+    }
+}
+
+test "a fragment changes nothing" {
+    verify.property(seed: 3, trials: 1000) { mut t =>
+        // Spaces at the end would become a part of the body.
+        let url = any_url(mut t).trim_bytes({ b => b <= ' ' })
+        parsed("$url#${any_body(mut t)}#,") == parsed(url)
+    }
+}
+
+priv fn escape_all(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push("%${std.text.fmt_hex_u64(b.to_u64(), 2)}") }
+    out
+}
+
+test "escaping every byte of a body changes nothing" {
+    verify.property(seed: 4, trials: 1000) { mut t =>
+        let text = "${any_base64(mut t)}."
+        if parsed("data:,${escape_all(text)}") != parsed("data:,$text") { return false }
+
+        let base64 = any_base64(mut t)
+        let start = "data:;base64,".len()
+        match (try parse("data:;base64,$base64"), try parse("data:;base64,${escape_all(base64)}")) {
+            (.Err(.InvalidBase64 { at: plain }), .Err(.InvalidBase64 { at: escaped })) => {
+                escaped - start == (plain - start) * 3
+            }
+            (plain, escaped) => plain == escaped,
+        }
+    }
+}
+
+test "escapes can hold any bytes" {
+    verify.property(seed: 8, trials: 500) { mut t =>
+        let bytes = t.bytes(32)
+        let .Ok(content) = try parse("data:,${escape_all(bytes)}") else { return false }
+        content.body == bytes
+    }
+}
+
+test "a content type gives the same media type and parameters again" {
+    verify.property(seed: 5, trials: 2000) { mut t =>
+        let .Ok(content) = try parse("data:${any_head(mut t)},") else { return false }
+        let content_type = content.content_type()
+        if parse_mime(content_type) != .Some((content.media_type.clone(), content.params.clone())) { return false }
+        // A URL escapes the quotes after a `?`.
+        content_type.contains("?") || (try parse("data:$content_type,")).ok() == .Some(Content { body: [], ..content })
+    }
+}
+
+test "param finds each name in any case" {
+    verify.property(seed: 6, trials: 1000) { mut t =>
+        let .Ok(content) = try parse("data:${any_head(mut t)},") else { return false }
+        for param in content.params {
+            if content.param(param.name) != .Some(param.value) { return false }
+            if content.param(std.text.ascii_upper_str(param.name)) != .Some(param.value) { return false }
+            if content.param("${param.name}-").is_some() { return false }
+        }
+        content.param("").is_none()
+    }
+}
+
+// Comparing `build` with the model
+
+/// `build` like the model. If it succeeds, the URL is safe text and `parse` gets everything back.
+priv fn assert_build_like_model(media_type: str, body: Vec<u8>, params: Vec<Param>) needs { std.test.Asserts } {
+    let got = try build(media_type, body, params)
+    let want = try model_build(media_type, body, params)
+    if got != want { std.test.fail_msg("$media_type, $params, $body: got $got, want $want") }
+    if got is .Ok(url) {
+        assert only(url, "$URL_TOKEN:/;=,")
+        let content = Content {
+            media_type: lower(media_type)
+            params: [Param { name: lower(p.name), value: p.value.clone() } for p in params]
+            body: body.clone()
+        }
+        std.test.assert_msg((try parse(url)) == .Ok(move content), url)
+    }
+}
+
+test "build encodes every byte at every length" {
+    assert_build_like_model("a/b", [], [])
+    for len in 1u64..=7 {
+        for b in 0u64..256 { assert_build_like_model("a/b", [(b + i * 85).to_u8() for i in 0..len], []) }
+    }
+}
+
+test "build allows the same characters everywhere" {
+    for char in nasty_parts() {
+        for text in [char.clone(), "${char}x", "x$char", "x${char}X"] {
+            assert_build_like_model("$text/a", b"", [])
+            assert_build_like_model("a/$text", b"", [])
+            let first = Param { name: "first", value: "1" }
+            assert_build_like_model("a/b", b"", [first.clone(), Param { name: text.clone(), value: "2" }])
+            assert_build_like_model("a/b", b"", [first.clone(), Param { name: "x", value: text.clone() }])
+        }
+    }
+}
+
+test "build names the first wrong parameter" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed: 7, trials: 2000) { mut t =>
+        let params: Vec<Param> = []
+        for _ in 0..t.pick(7) {
+            let name = any_of(mut t, ["a", "A", "b", "c", "d", "e", "F", "G", "x-Y", "%41", "", "a b"])
+            params.push(Param { name, value: any_of(mut t, ["1", "1", "Utf-8", "%2C", "a", "1", "", "\"1\""]) })
+        }
+        let media_type = any_of(mut t, ["a/b", "a/b", "A/svg+XML", "a/b", "a", "a/b;c=d"])
+        let want = try model_build(media_type, b"hi", params)
+        reach.sometimes("no error", want.is_ok() && params.len() > 4)
+        reach.sometimes("a wrong media type", want == .Err(.InvalidMediaType))
+        for i in 0..5 { reach.sometimes("params[$i] is wrong", want == .Err(param_error(i))) }
+        (try build(media_type, b"hi", params)) == want
+    }
+    reach.assert_all()
+}
+
+test "build writes at most 8192 bytes between the scheme and the comma" {
+    for len in 8191u64..=8193 {
+        // `;base64` counts.
+        let room = len - 7
+        let many: Vec<Param> = [Param { name: "p${i + 1000}", value: "v" } for i in 0..1021]
+        many.push(Param { name: "x", value: text_of_len(room - 3 - 1021 * 8 - 3, "", "v", "") })
+        let cases: Vec<(str, Vec<Param>)> = [
+            (text_of_len(room, "a/", "b", ""), []),
+            ("a/b", [Param { name: "x", value: text_of_len(room - 6, "", "v", "") }]),
+            ("a/b", [Param { name: text_of_len(room - 6, "", "n", ""), value: "1" }]),
+            ("a/b", many),
+        ]
+        for case in cases {
+            let (media_type, params) = case
+            assert_build_like_model(media_type, b"hi", params)
+            let error = (try build(media_type, b"hi", params)).err()
+            std.test.assert_eq("$len bytes", error, if len > 8192 { .Some(.MediaTypeTooLong) } else { .None })
+        }
+    }
+}
+
+test "build stops at the parameter that is too long" {
+    let params: Vec<Param> = [Param { name: "p$i", value: std.text.repeat("v", 100_000) } for i in 0..20]
+    let before = std.perf.heap_bytes()
+    assert (try build("a/b", b"", params)).err() == .Some(.MediaTypeTooLong)
+    assert std.perf.heap_bytes() - before < 500_000
+}

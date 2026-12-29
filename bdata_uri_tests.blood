@@ -136,16 +136,6 @@ test "a missing comma fails" {
     }
 }
 
-test "a media type can have 8192 bytes" {
-    // `a/b;x=` has 6 bytes.
-    let value = std.text.repeat("v", 8186)
-    let longest = parse("data:a/b;x=$value,y")?
-    assert longest.param("x") == .Some(value)
-    assert (try parse("data:a/b;x=v$value,y")).err() == .Some(.MediaTypeTooLong)
-    // The limit does not apply to the body.
-    assert parse("data:,$value$value")?.body.len() == 16372
-}
-
 test "broken base64 fails with its place in the URL" {
     let cases: Vec<(str, u64)> = [
         // Characters outside the alphabet, also those of base64url.
@@ -274,15 +264,6 @@ test "build refuses a parameter that parse would read differently" {
             == .Some(.InvalidParam(1))
     }
     assert (try build("a/b", b"", [good.clone(), Param { name: "X", value: "2" }])).err() == .Some(.InvalidParam(1))
-}
-
-test "build and parse have the same limit for the media type" {
-    // `a/b;x=` and `;base64` have 13 bytes.
-    let value = std.text.repeat("v", 8179)
-    let url = build("a/b", b"hi", [Param { name: "x", value: value.clone() }])?
-    assert parse(url)?.param("x") == .Some(value)
-    assert (try build("a/b", b"", [Param { name: "x", value: "v$value" }])).err() == .Some(.MediaTypeTooLong)
-    assert (try build("a/$value$value", b"")).err() == .Some(.MediaTypeTooLong)
 }
 
 priv fn any_token(mut t: std.Tape) -> str {
