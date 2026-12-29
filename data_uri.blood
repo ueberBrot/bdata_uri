@@ -1,0 +1,327 @@
+/// Reads a `data:` URL into its media type and bytes, and builds one from them.
+///
+/// It follows the "data: URL processor" in the WHATWG Fetch standard, as browsers do. That standard
+/// differs from RFC 2397 in places.
+namespace data_uri
+
+/// The longest media type with parameters, in bytes of the URL. Without a limit, the parameters of
+/// an untrusted URL could take many times its size in memory, and too long to compare.
+priv const MAX_MEDIA_TYPE: u64 = 8192
+
+/// A media type parameter, such as `charset=utf-8`.
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub value: str
+}
+
+/// What a `data:` URL contains.
+@derive(Eq, Show)
+pub struct Content {
+    /// The type and subtype in lowercase, such as `image/png`.
+    pub media_type: str
+    /// In the order of the URL. The names are in lowercase and unique. The values are as written,
+    /// without quotes.
+    pub params: Vec<Param>
+    pub body: Vec<u8>
+}
+
+/// Why `parse` refused a URL.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The text does not start with `data:`.
+    NotDataUrl
+    /// No comma separates the media type from the body. A comma after `#` does not count.
+    MissingComma
+    /// The media type with its parameters is longer than 8192 bytes.
+    MediaTypeTooLong
+    /// `at` is the byte offset in the URL of the first character that does not fit, or the end of
+    /// the body if characters are missing.
+    InvalidBase64 { at: u64 }
+}
+
+/// Why `build` refused its arguments.
+@derive(Copy, Eq, Show)
+pub enum BuildError {
+    /// The media type is not of the form `type/subtype`, or has a character that is not allowed.
+    InvalidMediaType
+    /// `params[index]` has an empty name or value, a character that is not allowed, or the name of
+    /// an earlier parameter.
+    InvalidParam { index: u64 }
+    /// The media type with its parameters is longer than 8192 bytes.
+    MediaTypeTooLong
+}
+
+/// Reads a `data:` URL.
+///
+/// The body stays bytes. The `charset` parameter does not change it.
+///
+/// Like a browser, `parse` accepts these:
+/// - A media type that is missing or malformed becomes `text/plain` with `charset=US-ASCII`. If
+///   only the type is missing, as in `data:;charset=utf-8,x`, it becomes `text/plain` and the
+///   parameters stay.
+/// - A malformed parameter is dropped. If a name occurs twice, the first one counts.
+/// - A `%` without two hex digits stays in the body as it is.
+/// - Base64 can lack its `=` padding and can contain whitespace.
+/// - Spaces and control characters around the URL, tabs and line breaks anywhere in it, and a
+///   fragment (`#` and what follows) are ignored.
+///
+/// The memory it uses is at most about twice the length of `url`, plus a fixed amount.
+pub fn parse(url: str) -> Content fails { Error } {
+    let at: u64 = 0
+    let end = url.len()
+    while at < end && url.byte(at) <= ' ' { at += 1 }
+    while end > at && url.byte(end - 1) <= ' ' { end -= 1 }
+    for expected in std.bytes.of_str("data:") {
+        at = skip_breaks(url, at, end)
+        if at == end || std.text.ascii_lower(url.byte(at)) != expected { fail .NotDataUrl }
+        at += 1
+    }
+    end = std.text.find_byte_in(url, at, end, '#')
+    let comma = std.text.find_byte_in(url, at, end, ',')
+    if comma == end { fail .MissingComma }
+    if comma - at > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
+
+    let head = serialize_head(url, at, comma)
+    let media_type = strip_base64(head)
+    let body = if media_type.len() < head.len() {
+        decode_base64(url, comma + 1, end)?
+    } else {
+        percent_decode(url, comma + 1, end, .Keep)
+    }
+    let (essence, params) = if media_type.starts_with(";") {
+        parse_media_type("text/plain$media_type")
+    } else {
+        parse_media_type(media_type)
+    } ?? ("text/plain", [Param { name: "charset", value: "US-ASCII" }])
+    Content { media_type: essence, params, body }
+}
+
+/// The value of the parameter `name`, or `.None`. The case of `name` does not matter.
+pub fn Content.param(c: Content, name: str) -> Option<view str> {
+    for i in 0..c.params.len() {
+        if std.text.eq_ignore_ascii_case(c.params[i].name, name) { return .Some(c.params[i].value) }
+    }
+    .None
+}
+
+/// The media type with its parameters, as in a `Content-Type` header: `text/plain;charset=utf-8`.
+/// A value is quoted if it needs quotes.
+pub fn Content.content_type(c: Content) -> str {
+    let out = c.media_type.clone()
+    for param in c.params {
+        out.push(";")
+        out.push(param.name)
+        out.push("=")
+        if is_token(param.value) {
+            out.push(param.value)
+        } else {
+            out.push("\"")
+            out.push(param.value.replace("\\", "\\\\").replace("\"", "\\\""))
+            out.push("\"")
+        }
+    }
+    out
+}
+
+/// Builds a base64 `data:` URL, such as `data:text/plain;charset=utf-8;base64,aGk=`.
+///
+/// `media_type` is a type and subtype without parameters. `build` writes it and the names in
+/// `params` in lowercase. `parse` gets the same data back from the result.
+///
+/// The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other
+/// characters fail, because browsers do not decode escapes in this part of the URL.
+///
+/// `build` accepts types that can run scripts, such as `text/html` and `image/svg+xml`.
+pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { BuildError } {
+    let slash = std.text.find_byte_in(media_type, 0, media_type.len(), '/')
+    if slash == media_type.len() || !is_url_token(media_type[..slash]) || !is_url_token(media_type[slash + 1..]) {
+        fail .InvalidMediaType
+    }
+    let out = "data:"
+    out.push(std.text.ascii_lower_str(media_type))
+    for i in 0..params.len() {
+        let param = params[i]
+        // Checked here too, so that the search for equal names stays short.
+        if out.len() > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
+        if !is_url_token(param.name) || !is_url_token(param.value) { fail .InvalidParam(i) }
+        for earlier in params[..i] {
+            if std.text.eq_ignore_ascii_case(earlier.name, param.name) { fail .InvalidParam(i) }
+        }
+        out.push(";")
+        out.push(std.text.ascii_lower_str(param.name))
+        out.push("=")
+        out.push(param.value)
+    }
+    out.push(";base64")
+    if out.len() - 5 > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
+    out.push(",")
+    std.enc.push_base64(mut out, body, body.len(), .Standard)
+    out
+}
+
+/// The first position from `from` that is not a tab or a line break. URL parsers ignore these.
+priv fn skip_breaks(url: str, from: u64, end: u64) -> u64 {
+    let at = from
+    while at < end && (url.byte(at) == '\t' || url.byte(at) == '\n' || url.byte(at) == '\r') { at += 1 }
+    at
+}
+
+/// The part before the comma, trimmed, with the characters escaped that a URL parser escapes. The
+/// result has only characters from space to `~`.
+priv fn serialize_head(url: str, from: u64, comma: u64) -> str {
+    let out = ""
+    let in_query = false
+    let at = skip_breaks(url, from, comma)
+    while at < comma {
+        let b = url.byte(at)
+        at = skip_breaks(url, at + 1, comma)
+        let escape = if in_query {
+            b == ' ' || b == '"' || b == '<' || b == '>'
+        } else {
+            b == ' ' && at < comma && url.byte(at) == '?'
+        }
+        if escape || b < ' ' || b > '~' {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        if b == '?' { in_query = true }
+    }
+    out.trim()
+}
+
+/// `head` without a `;base64` at its end. There can be spaces after the `;`.
+priv fn strip_base64(head: str) -> view str {
+    let len = head.len()
+    if len < 7 || !std.text.eq_ignore_ascii_case(head[len - 6..], "base64") { return head }
+    let rest: view str = head[..len - 6]
+    rest = rest.trim_end_view()
+    if rest.ends_with(";") { rest[..rest.len() - 1] } else { head }
+}
+
+/// The type with its subtype, and the parameters. `text` must come from `serialize_head`.
+priv fn parse_media_type(text: str) -> Option<(str, Vec<Param>)> {
+    let end = text.len()
+    let at = std.text.find_byte_in(text, 0, end, ';')
+    let essence = text[..at].trim_end()
+    let slash = std.text.find_byte_in(essence, 0, essence.len(), '/')
+    if slash == essence.len() || !is_token(essence[..slash]) || !is_token(essence[slash + 1..]) { return .None }
+
+    let params: Vec<Param> = []
+    while at < end {
+        // `at` is at a `;`.
+        at += 1
+        while at < end && text.byte(at) == ' ' { at += 1 }
+        let start = at
+        while at < end && text.byte(at) != ';' && text.byte(at) != '=' { at += 1 }
+        let name = std.text.ascii_lower_str(text[start..at].clone())
+        if at == end || text.byte(at) == ';' { continue }
+        at += 1
+        let quoted = at < end && text.byte(at) == '"'
+        let value = ""
+        if quoted {
+            value = parse_quoted(text, mut at)
+            at = std.text.find_byte_in(text, at, end, ';')
+        } else {
+            let stop = std.text.find_byte_in(text, at, end, ';')
+            value = text[at..stop].trim_end()
+            at = stop
+        }
+        // Any character of `text` is allowed in a value.
+        if (quoted || !value.is_empty()) && is_token(name) && !params.any({ p => p.name == name }) {
+            params.push(Param { name, value })
+        }
+    }
+    .Some((std.text.ascii_lower_str(essence), params))
+}
+
+/// Reads the quoted string that starts at `at`, and moves `at` to the closing quote. If that is
+/// missing, the string goes up to the end.
+priv fn parse_quoted(text: str, mut at: u64) -> str {
+    let out = ""
+    at += 1
+    while at < text.len() && text.byte(at) != '"' {
+        if text.byte(at) == '\\' && at + 1 < text.len() { at += 1 }
+        out.push(text[at..at + 1])
+        at += 1
+    }
+    out
+}
+
+/// Whether `s` is a token of HTTP, the form of types, subtypes and parameter names.
+priv fn is_token(s: str) -> bool {
+    for i in 0..s.len() {
+        match s.byte(i) {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => {}
+            b => if !std.text.is_ascii_alnum(b) { return false }
+        }
+    }
+    !s.is_empty()
+}
+
+/// Whether `s` is a token that keeps its meaning in a URL. A `#` would start the fragment.
+priv fn is_url_token(s: str) -> bool { is_token(s) && !s.contains("#") }
+
+@derive(Copy, Eq)
+priv enum Space {
+    Keep
+    Drop
+}
+
+/// The decoded byte at `at`, and the position of the next one.
+priv fn next_byte(url: str, at: u64, end: u64) -> (u8, u64) {
+    let b = url.byte(at)
+    let next = skip_breaks(url, at + 1, end)
+    if b == '%' && next < end {
+        let low = skip_breaks(url, next + 1, end)
+        if low < end && std.enc.hex_nibble(url.byte(next)) is .Some(h) && std.enc.hex_nibble(url.byte(low)) is .Some(l) {
+            return (h * 16 + l, skip_breaks(url, low + 1, end))
+        }
+    }
+    (b, next)
+}
+
+priv fn percent_decode(url: str, from: u64, end: u64, space: Space) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(end - from)
+    let at = skip_breaks(url, from, end)
+    while at < end {
+        let (b, next) = next_byte(url, at, end)
+        if space == .Keep || !std.text.is_ascii_space(b) { out.push(b) }
+        at = next
+    }
+    out
+}
+
+/// The "forgiving-base64 decode" of the WHATWG Infra standard.
+priv fn decode_base64(url: str, from: u64, end: u64) -> Vec<u8> fails { Error } {
+    let chars = percent_decode(url, from, end, .Drop)
+    if chars.len() % 4 == 0 {
+        for _ in 0..2 {
+            if chars.len() > 0 && chars[chars.len() - 1] == '=' { chars.truncate(chars.len() - 1) }
+        }
+    }
+    let body = std.enc.base64_decode_vec_with(chars, .StandardNoPad, .Lenient) catch {
+        std.Malformed { at } => fail .InvalidBase64(offset_of(url, from, end, at))
+    }
+    // `.Lenient` stops at the first `=`, but padding is allowed only at the end.
+    let pad = chars.find_index({ b => b == '=' })
+    if pad is .Some(at) { fail .InvalidBase64(offset_of(url, from, end, at)) }
+    body
+}
+
+/// Where the base64 character number `index` is in `url`.
+priv fn offset_of(url: str, from: u64, end: u64, index: u64) -> u64 {
+    let left = index
+    let at = skip_breaks(url, from, end)
+    while at < end {
+        let (b, next) = next_byte(url, at, end)
+        if !std.text.is_ascii_space(b) {
+            if left == 0 { break }
+            left -= 1
+        }
+        at = next
+    }
+    at
+}

@@ -1,0 +1,87 @@
+# data_uri
+
+A Blood library that reads a `data:` URL into its media type and bytes. It can also build a URL from a media type and bytes.
+
+## Install
+
+```sh
+blood pkg add github:ueberBrot/blood-data-uri@v0.1.0 --name data_uri
+```
+
+The library needs no capabilities and has no dependencies. Only its tests use the `verify` package. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
+
+## Example
+
+This is [`examples/basic_tests.blood`](examples/basic_tests.blood).
+
+```blood
+namespace examples.basic
+
+test "read a data URL" {
+    let content = data_uri.parse("data:text/plain;charset=utf-8;base64,SGVsbG8=")?
+    assert content.media_type == "text/plain"
+    assert content.param("charset") == .Some("utf-8")
+    assert content.body == b"Hello"
+}
+
+test "build a data URL" {
+    assert data_uri.build("application/json", b"{}")? == "data:application/json;base64,e30="
+}
+```
+
+## Read a URL
+
+```blood
+pub fn parse(url: str) -> Content fails { Error }
+pub fn Content.param(c: Content, name: str) -> Option<view str>
+pub fn Content.content_type(c: Content) -> str
+```
+
+`Content` has the fields `media_type`, `params` and `body`. `content_type` returns the media type with its parameters, as in a `Content-Type` header.
+
+`parse` follows the [data: URL processor](https://fetch.spec.whatwg.org/#data-url-processor) of the WHATWG Fetch standard, as browsers do:
+
+- `media_type` and the parameter names are in lowercase. The values keep their case.
+- A missing or malformed media type becomes `text/plain` with `charset=US-ASCII`. If only the type is missing, as in `data:;charset=utf-8,x`, it becomes `text/plain` and the parameters stay.
+- A malformed parameter is dropped. If a name occurs twice, the first one counts.
+- The body is base64 only if `;base64` is the last part before the comma. Otherwise it is percent-encoded text.
+- `body` contains bytes, and it can be empty. The library never converts it to another text encoding.
+- A `%` without two hex digits stays in the body. A `+` stays a `+`.
+- Base64 can lack its `=` padding and can contain whitespace. The base64url characters `-` and `_` fail.
+- Spaces and control characters around the URL are ignored. So are tabs and line breaks anywhere in it, and the fragment (`#` and what follows).
+
+`parse` differs from the standard in two cases:
+
+- A media type with parameters that is longer than 8192 bytes fails. This limits what an untrusted URL can cost.
+- A URL that starts with `data:/` has no valid media type. A browser reads its start as a host or a path. `parse` treats it like any other malformed media type.
+
+RFC 2397 has other rules. For example, it allows percent escapes in parameter values. `parse` leaves them as they are, so `x=%2C` has the value `%2C`.
+
+### Errors
+
+| Error | Cause |
+|---|---|
+| `NotDataUrl` | The text does not start with `data:`. |
+| `MissingComma` | No comma comes before the end or the fragment. |
+| `MediaTypeTooLong` | The media type with its parameters is longer than 8192 bytes. |
+| `InvalidBase64 { at }` | The base64 is broken at the byte offset `at` in the URL. |
+
+An error never contains text from the URL. The memory that `parse` uses is at most about twice the length of the URL, plus a fixed amount.
+
+## Build a URL
+
+```blood
+pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { BuildError }
+```
+
+Pass parameters separately, for example `[data_uri.Param { name: "charset", value: "utf-8" }]`. The body is always written as base64.
+
+- The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other characters fail with `InvalidMediaType` or `InvalidParam { index }`, because browsers do not decode escapes in this part of the URL.
+- An empty value or a name that occurs twice also fails with `InvalidParam`.
+- The limit of 8192 bytes applies here too.
+
+If the URL goes into an HTML page, consider `html.Url.from_data` from the official `html` package. It accepts only some image, font and audio types and WebAssembly, without parameters. `build` accepts every type, also those that can run scripts, such as `text/html` and `image/svg+xml`.
+
+## License
+
+[ISC](LICENSE). The test data in `wpt/` comes from [web-platform-tests](https://github.com/web-platform-tests/wpt) and has the [3-Clause BSD License](wpt/LICENSE.md).

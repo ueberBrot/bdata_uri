@@ -1,0 +1,308 @@
+namespace data_uri
+
+/// The media type with parameters and the body as text, or the error.
+priv fn read(url: str) -> str {
+    let content = parse(url) catch { e => return "$e" }
+    "${content.content_type()} ${std.text.from_utf8_lossy(content.body)}"
+}
+
+priv fn read_body(url: str) -> Vec<u8> fails { Error } { parse(url)?.body.clone() }
+
+test "a URL without a media type is US-ASCII text" {
+    assert parse("data:,A%20brief%20note")? == Content {
+        media_type: "text/plain"
+        params: [Param { name: "charset", value: "US-ASCII" }]
+        body: b"A brief note"
+    }
+}
+
+test "a base64 body is decoded" {
+    let content = parse("data:image/png;base64,iVBORw0KGgo=")?
+    assert content.media_type == "image/png"
+    assert content.params.is_empty()
+    assert content.body == [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+}
+
+test "the body stays bytes whatever the charset says" {
+    // The Greek example of RFC 2397.
+    let content = parse("data:text/plain;charset=iso-8859-7,%be%fg%be")?
+    assert content.param("charset") == .Some("iso-8859-7")
+    assert content.body == [0xbe, 0x25, 0x66, 0x67, 0xbe]
+    assert read_body("data:;charset=utf-16,é")? == [0xc3, 0xa9]
+}
+
+test "the scheme, media type, names and base64 marker ignore case" {
+    assert read("DaTa:Image/SVG+Xml;CharSet=UTF-8;BASE64,aGk=") == "image/svg+xml;charset=UTF-8 hi"
+}
+
+test "parameters keep their order and the first of two equal names" {
+    let content = parse("data:text/plain;b=1;A=2;B=3;=4;c;d=;(=5;e=\"\",x")?
+    assert content.params == [
+        Param { name: "b", value: "1" },
+        Param { name: "a", value: "2" },
+        Param { name: "e", value: "" },
+    ]
+    assert content.param("B") == .Some("1")
+    assert content.param("d").is_none()
+}
+
+test "a quoted parameter loses its quotes and gets them back in content_type" {
+    let content = parse("data:a/b;x=\"p;q\\\"\\\\r\"junk;y=\"z\";w=\"open\\,x")?
+    assert content.param("x") == .Some("p;q\"\\r")
+    assert content.param("y") == .Some("z")
+    assert content.param("w") == .Some("open\\")
+    assert content.content_type() == "a/b;x=\"p;q\\\"\\\\r\";y=z;w=\"open\\\\\""
+}
+
+test "a missing or malformed media type becomes US-ASCII text" {
+    for head in ["", " ", "text", "text/", "/plain", "te xt/plain", "text/pla in", "a/b/c", "base64", "text;charset=x"] {
+        assert read("data:$head,x") == "text/plain;charset=US-ASCII x"
+    }
+    assert read("data:;charset=utf-8,x") == "text/plain;charset=utf-8 x"
+    assert read("data:;x=y;base64,aGk=") == "text/plain;x=y hi"
+}
+
+test "only the last base64 marker without a value counts" {
+    assert read("data:a/b;base64;x=y,aGk=") == "a/b;x=y aGk="
+    assert read("data:a/b;base64=1,aGk=") == "a/b;base64=1 aGk="
+    assert read("data:a/b;xbase64,aGk=") == "a/b aGk="
+    assert read("data:a/base64,aGk=") == "a/base64 aGk="
+    assert read("data:a/b;  base64  ,aGk=") == "a/b hi"
+}
+
+test "whitespace and control characters around the URL are ignored" {
+    assert read(" \t\n\0data:a/b,x y \r\n\u{1}") == "a/b x y"
+    // The space belongs to the body, because the URL ends with the fragment.
+    assert read("data:a/b,x #f ") == "a/b x "
+}
+
+test "tabs and line breaks in the URL are ignored" {
+    assert read("da\nta\t:a/\r\nb;ba\nse64\n,\naG\r\nk\t=") == "a/b hi"
+    assert read("data:a/b,x\ny%\n4\t1%0A") == "a/b xyA\n"
+}
+
+test "the fragment is ignored" {
+    assert read("data:a/b,x#y,z") == "a/b x"
+    assert read("data:a/b;base64,aGk=#!") == "a/b hi"
+    assert read("data:a/b,x%23y?z") == "a/b x#y?z"
+    assert read("data:a/b#,x") == "Error.MissingComma"
+}
+
+test "the body can be empty or contain commas" {
+    assert read("data:,") == "text/plain;charset=US-ASCII "
+    assert read("data:a/b;base64,") == "a/b "
+    assert read("data:a/b,,x,") == "a/b ,x,"
+}
+
+test "a plus sign in the body is not a space" {
+    assert read("data:a/b,x+y") == "a/b x+y"
+}
+
+test "a broken percent escape stays as it is" {
+    assert read("data:a/b,%") == "a/b %"
+    assert read("data:a/b,100%,%4") == "a/b 100%,%4"
+    assert read("data:a/b,%zz%%41%4g") == "a/b %zz%A%4g"
+    assert read("data:a/b,x%#41") == "a/b x%"
+}
+
+test "the media type is not percent-decoded" {
+    assert read("data:text%2Fplain,x") == "text/plain;charset=US-ASCII x"
+    assert read("data:a/b;x=%2C,x") == "a/b;x=%2C x"
+    assert read("data:a/b%3Bbase64,aGk=") == "a/b%3bbase64 aGk="
+}
+
+test "characters that a URL parser escapes are escaped in the media type" {
+    assert read("data:é/b;x=É~\u{7f},x") == "%c3%a9/b;x=%C3%89~%7F x"
+    // Spaces, quotes and angle brackets are escaped after a `?`, and one space before it.
+    assert read("data:a/b;x=a  ?b <\"c\">,x") == "a/b;x=\"a %20?b%20%3C%22c%22%3E\" x"
+}
+
+test "text that is not a data URL fails" {
+    for url in ["", " ", "data", "data;,x", "http://a/data:,x", "xdata:,x", "da ta:,x", "#data:,x"] {
+        assert (try parse(url)).err() == .Some(.NotDataUrl)
+    }
+}
+
+test "a missing comma fails" {
+    for url in ["data:", "data:text/plain", "data:text/plain;base64", "data:x%2Cy", "data:#,"] {
+        assert (try parse(url)).err() == .Some(.MissingComma)
+    }
+}
+
+test "a media type can have 8192 bytes" {
+    // `a/b;x=` has 6 bytes.
+    let value = std.text.repeat("v", 8186)
+    let longest = parse("data:a/b;x=$value,y")?
+    assert longest.param("x") == .Some(value)
+    assert (try parse("data:a/b;x=v$value,y")).err() == .Some(.MediaTypeTooLong)
+    // The limit does not apply to the body.
+    assert parse("data:,$value$value")?.body.len() == 16372
+}
+
+test "broken base64 fails with its place in the URL" {
+    let cases: Vec<(str, u64)> = [
+        // Characters outside the alphabet, also those of base64url.
+        ("data:;base64,aG!k", 15),
+        ("data:;base64,aG-_", 15),
+        ("data:;base64,aGké", 16),
+        // One character is too short, wherever it is.
+        ("data:;base64,a", 14),
+        ("data:;base64,aGkhI #f", 19),
+        // Padding of a wrong length or before the end.
+        ("data:;base64,=", 13),
+        ("data:;base64,aG=", 15),
+        ("data:;base64,aGk==", 16),
+        ("data:;base64,aGkh=", 17),
+        ("data:;base64,aG==aG==", 15),
+        // Escapes and ignored characters count in the place.
+        (" data:;base64,%61G\n %0A%21k", 23),
+    ]
+    for case in cases {
+        let (url, at) = case
+        std.test.assert_eq(url, (try parse(url)).err(), .Some(Error.InvalidBase64 { at }))
+    }
+}
+
+test "base64 can lack padding and contain whitespace" {
+    for body in ["YQ==", "YQ", "YR", "YQ%3D%3d", " Y Q = = ", "%20Y%09Q%0A%0C%0D=="] {
+        assert read("data:a/b;base64,$body") == "a/b a"
+    }
+}
+
+test "an error does not repeat the URL" {
+    let url = std.text.repeat("secret", 1000)
+    for text in [url.clone(), "data:$url", "data:$url$url,", "data:;base64,$url!"] {
+        let message = read(text)
+        assert message.starts_with("Error.")
+        assert message.len() < 40
+    }
+}
+
+/// Bytes that `parse` takes from the heap for `url`, freed ones included.
+priv fn heap_bytes_of(url: str) -> u64 {
+    let before = std.perf.heap_bytes()
+    let _ = try parse(url)
+    std.perf.heap_bytes() - before
+}
+
+test "the memory is in proportion to the URL" {
+    let long = std.text.repeat("aGkh", 250_000)
+    assert heap_bytes_of("data:a/b,$long") < 2_100_000
+    assert heap_bytes_of("data:;base64,$long") < 2_100_000
+    assert heap_bytes_of("data:;base64,$long!") < 2_100_000
+    assert heap_bytes_of("data:$long") < 1000
+    let params = ""
+    for i in 0..1100 { params.push(";$i=") ; params.push("v") }
+    assert params.len() < 8192
+    assert heap_bytes_of("data:$params,") < 1_000_000
+}
+
+/// The members of a JSON array.
+priv fn members(value: std.json.Value) -> Vec<std.json.Value> {
+    match value {
+        .List(items) => [items.get(i).clone() for i in 0..items.len()],
+        _ => [],
+    }
+}
+
+priv fn bytes_in(value: std.json.Value) -> Vec<u8> {
+    [(byte.as_u64() ?? 256).to_u8() for byte in members(value)]
+}
+
+test "the media types and bodies of web-platform-tests" {
+    provide { std.sys.Host } {
+        let cases = members(std.json.Value.parse(std.sys.Fs.read_text("wpt/data-urls.json")?)?)
+        assert cases.len() == 72
+        for case in cases {
+            let url = case.at(0)?.as_str() ?? ""
+            // Browsers refuse this one because of its port. `parse` does not look for a host.
+            if url == "data://test:test/,X" { continue }
+            let result = try parse(url)
+            match result {
+                .Ok(content) => {
+                    std.test.assert_eq_str(url, content.content_type(), case.at(1)?.as_str() ?? "a failure")
+                    std.test.assert_eq(url, content.body, bytes_in(case.at(2)?))
+                }
+                .Err(_) => std.test.assert_msg(case.at(1)?.is_null(), url),
+            }
+        }
+    }
+}
+
+test "the base64 bodies of web-platform-tests" {
+    provide { std.sys.Host } {
+        let cases = members(std.json.Value.parse(std.sys.Fs.read_text("wpt/base64.json")?)?)
+        assert cases.len() == 80
+        for case in cases {
+            let text = case.at(0)?.as_str() ?? "missing"
+            match try parse("data:;base64,$text") {
+                .Ok(content) => {
+                    std.test.assert_msg(!case.at(1)?.is_null(), text)
+                    std.test.assert_eq(text, content.body, bytes_in(case.at(1)?))
+                }
+                .Err(_) => std.test.assert_msg(case.at(1)?.is_null(), text),
+            }
+        }
+    }
+}
+
+test "build writes a base64 URL" {
+    assert build("text/plain", b"hi", [Param { name: "charset", value: "utf-8" }])?
+        == "data:text/plain;charset=utf-8;base64,aGk="
+    assert build("Image/SVG+xml", b"", [Param { name: "X", value: "Y" }])? == "data:image/svg+xml;x=Y;base64,"
+}
+
+test "build refuses a media type that parse would read differently" {
+    for media_type in ["", "text", "/", "text/", "/plain", "a/b/c", "a/b;x=y", "a/b,", "a/b#c", "a/b ", "a/b?c", "a/é", "a/\n"] {
+        assert (try build(media_type, b"")).err() == .Some(.InvalidMediaType)
+    }
+}
+
+test "build refuses a parameter that parse would read differently" {
+    let good = Param { name: "x", value: "1" }
+    for bad in ["", "a b", "a,b", "a;b", "a=b", "a#b", "a\"", "é", "a\n"] {
+        assert (try build("a/b", b"", [Param { name: bad.clone(), value: "1" }])).err() == .Some(.InvalidParam(0))
+        assert (try build("a/b", b"", [good.clone(), Param { name: "y", value: bad.clone() }])).err()
+            == .Some(.InvalidParam(1))
+    }
+    assert (try build("a/b", b"", [good.clone(), Param { name: "X", value: "2" }])).err() == .Some(.InvalidParam(1))
+}
+
+test "build and parse have the same limit for the media type" {
+    // `a/b;x=` and `;base64` have 13 bytes.
+    let value = std.text.repeat("v", 8179)
+    let url = build("a/b", b"hi", [Param { name: "x", value: value.clone() }])?
+    assert parse(url)?.param("x") == .Some(value)
+    assert (try build("a/b", b"", [Param { name: "x", value: "v$value" }])).err() == .Some(.MediaTypeTooLong)
+    assert (try build("a/$value$value", b"")).err() == .Some(.MediaTypeTooLong)
+}
+
+priv fn any_token(mut t: std.Tape) -> str {
+    let chars = "azAZ09!$%&'*+-.^_`|~"
+    let out = ""
+    for _ in 0..t.uint_span(1, 8) {
+        let i = t.pick(chars.len())
+        out.push(chars[i..i + 1])
+    }
+    out
+}
+
+test "parse returns what build got" {
+    verify.property(seed: 2397, trials: 500) { mut t =>
+        let media_type = "${any_token(mut t)}/${any_token(mut t)}"
+        let params: Vec<Param> = []
+        for _ in 0..t.pick(4) {
+            let name = any_token(mut t)
+            let value = any_token(mut t)
+            if !params.any({ p => p.name.eq_ignore_ascii_case(name) }) { params.push(Param { name, value }) }
+        }
+        let body = t.bytes(64)
+        let expected = Content {
+            media_type: std.text.ascii_lower_str(media_type)
+            params: [Param { name: std.text.ascii_lower_str(p.name), value: p.value.clone() } for p in params]
+            body: body.clone()
+        }
+        let .Ok(url) = try build(media_type, body, params) else { return false }
+        (try parse(url)).ok() == .Some(move expected)
+    }
+}

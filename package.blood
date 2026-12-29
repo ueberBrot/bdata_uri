@@ -1,0 +1,8 @@
+Package {
+    name: "data_uri"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    caps: []
+    test_caps: [.Fs]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
