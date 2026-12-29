@@ -68,10 +68,8 @@ pub enum BuildError {
 ///
 /// The memory it uses is at most about twice the length of `url`, plus a fixed amount.
 pub fn parse(url: str) -> Content fails { ParseError } {
-    let at: u64 = 0
-    let end = url.len()
-    while at < end && url.byte(at) <= ' ' { at += 1 }
-    while end > at && url.byte(end - 1) <= ' ' { end -= 1 }
+    let at = url.skip_bytes(0, { b => b <= ' ' })
+    let end = std.num.max(at, url.rskip_bytes(url.len(), { b => b <= ' ' }))
     for expected in std.bytes.of_str("data:") {
         at = skip_breaks(url, at, end)
         if at == end || std.text.ascii_lower(url.byte(at)) != expected { fail .NotDataUrl }
@@ -162,9 +160,7 @@ pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { B
 
 /// The first position from `from` that is not a tab or a line break. URL parsers ignore these.
 priv fn skip_breaks(url: str, from: u64, end: u64) -> u64 {
-    let at = from
-    while at < end && (url.byte(at) == '\t' || url.byte(at) == '\n' || url.byte(at) == '\r') { at += 1 }
-    at
+    std.num.min(end, url.skip_bytes(from, { b => b == '\t' || b == '\n' || b == '\r' }))
 }
 
 /// The part before the comma, trimmed, with the characters escaped that a URL parser escapes. The
@@ -212,10 +208,8 @@ priv fn parse_media_type(text: str) -> Option<(str, Vec<Param>)> {
     let params: Vec<Param> = []
     while at < end {
         // `at` is at a `;`.
-        at += 1
-        while at < end && text.byte(at) == ' ' { at += 1 }
-        let start = at
-        while at < end && text.byte(at) != ';' && text.byte(at) != '=' { at += 1 }
+        let start = text.skip_bytes(at + 1, { b => b == ' ' })
+        at = text.skip_bytes(start, { b => b != ';' && b != '=' })
         let name = std.text.ascii_lower_str(text[start..at].clone())
         if at == end || text.byte(at) == ';' { continue }
         at += 1
