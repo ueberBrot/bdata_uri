@@ -136,7 +136,8 @@ pub fn Content.param(c: Content, name: str) -> Option<view str> {
 }
 
 /// The media type with its parameters, as in a `Content-Type` header: `text/plain;charset=utf-8`.
-/// A value is quoted if it needs quotes.
+/// A value is quoted if it needs quotes. Fields that you set yourself are not checked, so a line break
+/// in them ends up in the result.
 pub fn Content.content_type(c: Content) -> str {
     let out = c.media_type.clone()
     for param in c.params {
