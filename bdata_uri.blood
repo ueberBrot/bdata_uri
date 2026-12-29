@@ -2,7 +2,7 @@
 ///
 /// It follows the "data: URL processor" in the WHATWG Fetch standard, as browsers do. That standard
 /// differs from RFC 2397 in places.
-namespace data_uri
+namespace bdata_uri
 
 /// The longest media type with parameters, in bytes of the URL. Without a limit, the parameters of
 /// an untrusted URL could take many times its size in memory, and too long to compare.

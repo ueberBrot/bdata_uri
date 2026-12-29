@@ -1,4 +1,4 @@
-namespace data_uri
+namespace bdata_uri
 
 /// The media type with parameters and the body as text, or the error.
 priv fn read(url: str) -> str {

@@ -1,12 +1,12 @@
 namespace examples.basic
 
 test "read a data URL" {
-    let content = data_uri.parse("data:text/plain;charset=utf-8;base64,SGVsbG8=")?
+    let content = bdata_uri.parse("data:text/plain;charset=utf-8;base64,SGVsbG8=")?
     assert content.media_type == "text/plain"
     assert content.param("charset") == .Some("utf-8")
     assert content.body == b"Hello"
 }
 
 test "build a data URL" {
-    assert data_uri.build("application/json", b"{}")? == "data:application/json;base64,e30="
+    assert bdata_uri.build("application/json", b"{}")? == "data:application/json;base64,e30="
 }

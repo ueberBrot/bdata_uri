@@ -1,11 +1,11 @@
-# data_uri
+# bdata_uri
 
 A Blood library that reads a `data:` URL into its media type and bytes. It can also build a URL from a media type and bytes.
 
 ## Install
 
 ```sh
-blood pkg add github:ueberBrot/blood-data-uri@v0.1.0 --name data_uri
+blood pkg add github:ueberBrot/bdata_uri@v0.1.0
 ```
 
 The library needs no capabilities and has no dependencies. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
@@ -18,14 +18,14 @@ This is [`examples/basic_tests.blood`](examples/basic_tests.blood).
 namespace examples.basic
 
 test "read a data URL" {
-    let content = data_uri.parse("data:text/plain;charset=utf-8;base64,SGVsbG8=")?
+    let content = bdata_uri.parse("data:text/plain;charset=utf-8;base64,SGVsbG8=")?
     assert content.media_type == "text/plain"
     assert content.param("charset") == .Some("utf-8")
     assert content.body == b"Hello"
 }
 
 test "build a data URL" {
-    assert data_uri.build("application/json", b"{}")? == "data:application/json;base64,e30="
+    assert bdata_uri.build("application/json", b"{}")? == "data:application/json;base64,e30="
 }
 ```
 
@@ -74,7 +74,7 @@ An error never contains text from the URL. The memory that `parse` uses is at mo
 pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { BuildError }
 ```
 
-Pass parameters separately, for example `[data_uri.Param { name: "charset", value: "utf-8" }]`. The body is always written as base64.
+Pass parameters separately, for example `[bdata_uri.Param { name: "charset", value: "utf-8" }]`. The body is always written as base64.
 
 - The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other characters fail with `InvalidMediaType` or `InvalidParam { index }`, because browsers do not decode escapes in this part of the URL.
 - An empty value or a name that occurs twice also fails with `InvalidParam`.
