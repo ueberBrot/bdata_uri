@@ -80,6 +80,7 @@ test "whitespace and control characters around the URL are ignored" {
 test "tabs and line breaks in the URL are ignored" {
     assert read("da\nta\t:a/\r\nb;ba\nse64\n,\naG\r\nk\t=") == "a/b hi"
     assert read("data:a/b,x\ny%\n4\t1%0A") == "a/b xyA\n"
+    assert read("data:\na/b,\nx%41\ny") == "a/b xAy"
 }
 
 test "the fragment is ignored" {
@@ -87,6 +88,10 @@ test "the fragment is ignored" {
     assert read("data:a/b;base64,aGk=#!") == "a/b hi"
     assert read("data:a/b,x%23y?z") == "a/b x#y?z"
     assert read("data:a/b#,x") == "ParseError.MissingComma"
+}
+
+test "spaces before a semicolon are ignored in the media type" {
+    assert read("data:a/b ;x=1 ;y=2,z") == "a/b;x=1;y=2 z"
 }
 
 test "the body can be empty or contain commas" {
@@ -116,10 +121,11 @@ test "characters that a URL parser escapes are escaped in the media type" {
     assert read("data:é/b;x=É~\u{7f},x") == "%c3%a9/b;x=%C3%89~%7F x"
     // Spaces, quotes and angle brackets are escaped after a `?`, and one space before it.
     assert read("data:a/b;x=a  ?b <\"c\">,x") == "a/b;x=\"a %20?b%20%3C%22c%22%3E\" x"
+    assert read("data:a/b;x=??<,x") == "a/b;x=\"??%3C\" x"
 }
 
 test "text that is not a data URL fails" {
-    for url in ["", " ", "data", "data;,x", "http://a/data:,x", "xdata:,x", "da ta:,x", "#data:,x"] {
+    for url in ["", " ", "data", "data\n", "data;,x", "http://a/data:,x", "xdata:,x", "da ta:,x", "#data:,x"] {
         assert (try parse(url)).err() == .Some(.NotDataUrl)
     }
 }
@@ -149,6 +155,7 @@ test "broken base64 fails with its place in the URL" {
         // One character is too short, wherever it is.
         ("data:;base64,a", 14),
         ("data:;base64,aGkhI #f", 19),
+        ("data:;base64,a\n", 14),
         // Padding of a wrong length or before the end.
         ("data:;base64,=", 13),
         ("data:;base64,aG=", 15),

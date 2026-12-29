@@ -42,7 +42,7 @@ pub fn Content.content_type(c: Content) -> str
 `parse` follows the [data: URL processor](https://fetch.spec.whatwg.org/#data-url-processor) of the WHATWG Fetch standard, as browsers do:
 
 - `media_type` and the parameter names are in lowercase. The values keep their case and lose their quotes.
-- Characters that a URL parser escapes are escaped in the parameters. For example, `é` becomes `%C3%A9`.
+- Characters that a URL parser escapes are escaped in the media type and the parameters. For example, `é` becomes `%C3%A9` in a value.
 - A missing or malformed media type becomes `text/plain` with `charset=US-ASCII`. If only the type is missing, as in `data:;charset=utf-8,x`, it becomes `text/plain` and the parameters stay.
 - A malformed parameter is dropped. If a name occurs twice, the first one counts.
 - The body is base64 only if `;base64` is the last part before the comma. Otherwise it is percent-encoded text.
@@ -54,7 +54,7 @@ pub fn Content.content_type(c: Content) -> str
 `parse` differs from the standard in two cases:
 
 - A URL with more than 8192 bytes between `data:` and the comma fails. This limits what an untrusted URL can cost.
-- A URL that starts with `data:/` has no valid media type. A browser reads the rest as a host or a path, so it can refuse the URL or remove parts such as `a/../`. `parse` treats it like any other malformed media type.
+- A URL that starts with `data:/` has no valid media type. A browser reads the rest as a host or a path, so it can refuse the URL, escape spaces or remove parts such as `a/../`. `parse` treats it like any other malformed media type.
 
 RFC 2397 has other rules. For example, it allows percent escapes in parameter values. `parse` leaves them as they are, so `x=%2C` has the value `%2C`.
 
