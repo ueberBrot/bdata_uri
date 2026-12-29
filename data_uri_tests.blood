@@ -6,7 +6,7 @@ priv fn read(url: str) -> str {
     "${content.content_type()} ${std.text.from_utf8_lossy(content.body)}"
 }
 
-priv fn read_body(url: str) -> Vec<u8> fails { Error } { parse(url)?.body.clone() }
+priv fn read_body(url: str) -> Vec<u8> fails { ParseError } { parse(url)?.body.clone() }
 
 test "a URL without a media type is US-ASCII text" {
     assert parse("data:,A%20brief%20note")? == Content {
@@ -85,7 +85,7 @@ test "the fragment is ignored" {
     assert read("data:a/b,x#y,z") == "a/b x"
     assert read("data:a/b;base64,aGk=#!") == "a/b hi"
     assert read("data:a/b,x%23y?z") == "a/b x#y?z"
-    assert read("data:a/b#,x") == "Error.MissingComma"
+    assert read("data:a/b#,x") == "ParseError.MissingComma"
 }
 
 test "the body can be empty or contain commas" {
@@ -159,7 +159,7 @@ test "broken base64 fails with its place in the URL" {
     ]
     for case in cases {
         let (url, at) = case
-        std.test.assert_eq(url, (try parse(url)).err(), .Some(Error.InvalidBase64 { at }))
+        std.test.assert_eq(url, (try parse(url)).err(), .Some(ParseError.InvalidBase64 { at }))
     }
 }
 
@@ -173,7 +173,7 @@ test "an error does not repeat the URL" {
     let url = std.text.repeat("secret", 1000)
     for text in [url.clone(), "data:$url", "data:$url$url,", "data:;base64,$url!"] {
         let message = read(text)
-        assert message.starts_with("Error.")
+        assert message.starts_with("ParseError.")
         assert message.len() < 40
     }
 }

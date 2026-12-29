@@ -8,7 +8,7 @@ A Blood library that reads a `data:` URL into its media type and bytes. It can a
 blood pkg add github:ueberBrot/blood-data-uri@v0.1.0 --name data_uri
 ```
 
-The library needs no capabilities and has no dependencies. Only its tests use the `verify` package. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
+The library needs no capabilities and has no dependencies. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
 
 ## Example
 
@@ -32,7 +32,7 @@ test "build a data URL" {
 ## Read a URL
 
 ```blood
-pub fn parse(url: str) -> Content fails { Error }
+pub fn parse(url: str) -> Content fails { ParseError }
 pub fn Content.param(c: Content, name: str) -> Option<view str>
 pub fn Content.content_type(c: Content) -> str
 ```
@@ -59,7 +59,7 @@ RFC 2397 has other rules. For example, it allows percent escapes in parameter va
 
 ### Errors
 
-| Error | Cause |
+| `ParseError` | Cause |
 |---|---|
 | `NotDataUrl` | The text does not start with `data:`. |
 | `MissingComma` | No comma comes before the end or the fragment. |

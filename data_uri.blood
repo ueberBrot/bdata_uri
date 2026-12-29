@@ -28,7 +28,7 @@ pub struct Content {
 
 /// Why `parse` refused a URL.
 @derive(Copy, Eq, Show)
-pub enum Error {
+pub enum ParseError {
     /// The text does not start with `data:`.
     NotDataUrl
     /// No comma separates the media type from the body. A comma after `#` does not count.
@@ -67,7 +67,7 @@ pub enum BuildError {
 ///   fragment (`#` and what follows) are ignored.
 ///
 /// The memory it uses is at most about twice the length of `url`, plus a fixed amount.
-pub fn parse(url: str) -> Content fails { Error } {
+pub fn parse(url: str) -> Content fails { ParseError } {
     let at: u64 = 0
     let end = url.len()
     while at < end && url.byte(at) <= ' ' { at += 1 }
@@ -295,7 +295,7 @@ priv fn percent_decode(url: str, from: u64, end: u64, space: Space) -> Vec<u8> {
 }
 
 /// The "forgiving-base64 decode" of the WHATWG Infra standard.
-priv fn decode_base64(url: str, from: u64, end: u64) -> Vec<u8> fails { Error } {
+priv fn decode_base64(url: str, from: u64, end: u64) -> Vec<u8> fails { ParseError } {
     let chars = percent_decode(url, from, end, .Drop)
     if chars.len() % 4 == 0 {
         for _ in 0..2 {
