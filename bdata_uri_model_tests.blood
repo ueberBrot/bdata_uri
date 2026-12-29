@@ -417,6 +417,42 @@ test "one odd part at any place of a long body" {
     }
 }
 
+/// Text that is special in a body of text, of base64, or of both.
+priv const ODD_PARTS: Vec<str> = [
+    "!", "=", "==", " ", "\n", "\t", "\r\n", "\u{c}", "-", "%", "%4", "%41", "%3D", "%0A", "%20", "%\n4\n1", "é", "%C3", "\0",
+]
+
+test "one odd part next to the edge of a block" {
+    // `std` takes a body in blocks of 16 to 4096 bytes.
+    let edges: Vec<(u64, Vec<u64>)> = [(300, [8, 16, 24, 32, 48, 64, 96, 128, 256]), (4200, [1024, 4096])]
+    for (size, places) in edges {
+        let text = std.text.repeat("aGkhbG9u", size / 8)
+        let len = text.len()
+        for edge in places {
+            for at in [edge - 1, edge, edge + 1, len - edge - 1, len - edge, len - edge + 1] {
+                for part in ODD_PARTS {
+                    let body = "${text[..at]}$part${text[at..]}"
+                    assert_like_model("data:,$body")
+                    assert_like_model("data:;base64,$body")
+                }
+            }
+        }
+    }
+}
+
+test "plain runs of every length between two odd parts" {
+    let text = std.text.repeat("aGkhbG9u", 9)
+    for len in 0..=text.len() {
+        for part in ODD_PARTS {
+            for next in ["\n", "%", "%41", " ", "="] {
+                let body = "$part${text[..len]}$next${text[len..]}"
+                assert_like_model("data:,$body")
+                assert_like_model("data:;base64,$body")
+            }
+        }
+    }
+}
+
 test "every byte as an escape" {
     for b in 0u8..=255 {
         let escape = "%${std.text.fmt_hex_u64(b.to_u64(), 2)}"
@@ -577,6 +613,39 @@ test "any URL" {
         let hits = if reach.site(class) is .Some(site) { site.hits } else { 0 }
         std.test.assert_msg(hits >= 100, "$class: $hits")
     }
+}
+
+/// Long runs of plain characters with a few odd parts between them.
+priv fn any_long_body(mut t: std.Tape) -> str {
+    let text = std.text.repeat("aGkhbG9u", 40)
+    let odd = any_run(mut t, 3, ODD_PARTS)
+    let out = ""
+    for _ in 0..t.pick(5) {
+        out.push(text[..t.pick(text.len())])
+        out.push(any_of(mut t, [odd.clone(), odd.clone(), "%2B", "\n", "aGk"]))
+    }
+    out
+}
+
+test "any long body" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed: 9, trials: 5000) { mut t =>
+        let body = any_long_body(mut t)
+        let text = "data:,$body"
+        let base64 = "data:;base64,$body"
+        let want = expected(base64)
+        let breaks = body.contains("\n") || body.contains("\t")
+        let bare = !breaks && !body.contains("%") && !body.contains(" ") && !body.contains("\u{c}")
+        reach.sometimes("base64 to decode from the URL", bare && want.is_ok() && body.len() > 500)
+        reach.sometimes("an error in base64 to decode from the URL", bare && want.is_err() && body.len() > 500)
+        reach.sometimes("base64 to clean first", !bare && want.is_ok() && body.len() > 500)
+        reach.sometimes("an error in base64 to clean first", !bare && want.is_err() && body.len() > 500)
+        reach.sometimes("text with escapes", !breaks && body.contains("%2B") && !body.contains("%aG"))
+        reach.sometimes("text with a broken escape", !breaks && body.contains("%2B") && body.contains("%aG"))
+        reach.sometimes("text with line breaks", breaks && body.contains("%2B"))
+        parsed(base64) == want && parsed(text) == expected(text)
+    }
+    reach.assert_all()
 }
 
 // Changes of a URL that do not change the result

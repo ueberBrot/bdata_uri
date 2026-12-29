@@ -223,14 +223,34 @@ priv fn heap_bytes_of(url: str) -> u64 {
 
 test "the memory is in proportion to the URL" {
     let long = std.text.repeat("aGkh", 250_000)
-    assert heap_bytes_of("data:a/b,$long") < 2_100_000
-    assert heap_bytes_of("data:;base64,$long") < 2_100_000
-    assert heap_bytes_of("data:;base64,$long!") < 2_100_000
+    assert heap_bytes_of("data:a/b,$long") < 1_010_000
+    assert heap_bytes_of("data:a/b,$long%") < 1_010_000
+    assert heap_bytes_of("data:a/b,${std.text.repeat("%41", 250_000)}") < 260_000
+    // Only the result.
+    assert heap_bytes_of("data:;base64,$long") < 760_000
+    assert heap_bytes_of("data:;base64,$long!") < 760_000
+    // The cleaned base64 too.
+    assert heap_bytes_of("data:;base64,$long\n#") < 1_760_000
     assert heap_bytes_of("data:$long") < 1000
     let params = ""
     for i in 0..1100 { params.push(";$i=") ; params.push("v") }
     assert params.len() < 8192
     assert heap_bytes_of("data:$params,") < 1_000_000
+}
+
+/// Traps if `parse` needs many more steps than it has to for the URLs below.
+@budget(max_steps: 10_000_000)
+priv fn assert_few_steps(url: str) { let _ = try parse(url) }
+
+test "the time is in proportion to the URL" {
+    for unit in [
+        "a", " ", "\n", "%", "%41", "%4", "%\n", "%4\n\n\n", "=", "a\n", "aaaaaaaa\n", "é", "%${std.text.repeat("\n", 1000)}",
+    ] {
+        let body = std.text.repeat(unit, 20_000 / unit.len())
+        for url in ["data:,$body", "data:,$body%", "data:;base64,$body", "data:;base64,$body!", "data:$body"] {
+            assert_few_steps(url)
+        }
+    }
 }
 
 /// The members of a JSON array.
