@@ -68,6 +68,7 @@ test "only the last base64 marker without a value counts" {
     assert read("data:a/b;xbase64,aGk=") == "a/b aGk="
     assert read("data:a/base64,aGk=") == "a/base64 aGk="
     assert read("data:a/b;  base64  ,aGk=") == "a/b hi"
+    assert read("data:a/b;x=\"y  ; base64,aGk=") == "a/b;x=y hi"
 }
 
 test "whitespace and control characters around the URL are ignored" {

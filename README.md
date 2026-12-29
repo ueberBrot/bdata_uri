@@ -41,7 +41,8 @@ pub fn Content.content_type(c: Content) -> str
 
 `parse` follows the [data: URL processor](https://fetch.spec.whatwg.org/#data-url-processor) of the WHATWG Fetch standard, as browsers do:
 
-- `media_type` and the parameter names are in lowercase. The values keep their case.
+- `media_type` and the parameter names are in lowercase. The values keep their case and lose their quotes.
+- Characters that a URL parser escapes are escaped in the parameters. For example, `é` becomes `%C3%A9`.
 - A missing or malformed media type becomes `text/plain` with `charset=US-ASCII`. If only the type is missing, as in `data:;charset=utf-8,x`, it becomes `text/plain` and the parameters stay.
 - A malformed parameter is dropped. If a name occurs twice, the first one counts.
 - The body is base64 only if `;base64` is the last part before the comma. Otherwise it is percent-encoded text.
@@ -52,8 +53,8 @@ pub fn Content.content_type(c: Content) -> str
 
 `parse` differs from the standard in two cases:
 
-- A media type with parameters that is longer than 8192 bytes fails. This limits what an untrusted URL can cost.
-- A URL that starts with `data:/` has no valid media type. A browser reads its start as a host or a path. `parse` treats it like any other malformed media type.
+- A URL with more than 8192 bytes between `data:` and the comma fails. This limits what an untrusted URL can cost.
+- A URL that starts with `data:/` has no valid media type. A browser reads the rest as a host or a path, so it can refuse the URL or remove parts such as `a/../`. `parse` treats it like any other malformed media type.
 
 RFC 2397 has other rules. For example, it allows percent escapes in parameter values. `parse` leaves them as they are, so `x=%2C` has the value `%2C`.
 
@@ -63,7 +64,7 @@ RFC 2397 has other rules. For example, it allows percent escapes in parameter va
 |---|---|
 | `NotDataUrl` | The text does not start with `data:`. |
 | `MissingComma` | No comma comes before the end or the fragment. |
-| `MediaTypeTooLong` | The media type with its parameters is longer than 8192 bytes. |
+| `MediaTypeTooLong` | More than 8192 bytes are between `data:` and the comma. |
 | `InvalidBase64 { at }` | The base64 is broken at the byte offset `at` in the URL. |
 
 An error never contains text from the URL. The memory that `parse` uses is at most about twice the length of the URL, plus a fixed amount.
@@ -78,7 +79,7 @@ Pass parameters separately, for example `[bdata_uri.Param { name: "charset", val
 
 - The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other characters fail with `InvalidMediaType` or `InvalidParam { index }`, because browsers do not decode escapes in this part of the URL.
 - An empty value or a name that occurs twice also fails with `InvalidParam`.
-- The limit of 8192 bytes applies here too.
+- The limit of 8192 bytes applies here too. It includes `;base64`.
 
 If the URL goes into an HTML page, consider `html.Url.from_data` from the official `html` package. It accepts only some image, font and audio types and WebAssembly, without parameters. `build` accepts every type, also those that can run scripts, such as `text/html` and `image/svg+xml`.
 

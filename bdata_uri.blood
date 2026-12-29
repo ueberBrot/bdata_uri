@@ -4,8 +4,8 @@
 /// differs from RFC 2397 in places.
 namespace bdata_uri
 
-/// The longest media type with parameters, in bytes of the URL. Without a limit, the parameters of
-/// an untrusted URL could take many times its size in memory, and too long to compare.
+/// The most bytes between `data:` and the comma. Without a limit, the parameters of an untrusted URL
+/// could take many times its size in memory, and too long to compare.
 priv const MAX_MEDIA_TYPE: u64 = 8192
 
 /// A media type parameter, such as `charset=utf-8`.
@@ -20,8 +20,8 @@ pub struct Param {
 pub struct Content {
     /// The type and subtype in lowercase, such as `image/png`.
     pub media_type: str
-    /// In the order of the URL. The names are in lowercase and unique. The values are as written,
-    /// without quotes.
+    /// In the order of the URL. The names are in lowercase and unique. The values keep their case and
+    /// lose their quotes. Characters that a URL parser escapes are escaped, such as `%C3%A9` for `é`.
     pub params: Vec<Param>
     pub body: Vec<u8>
 }
@@ -33,7 +33,7 @@ pub enum ParseError {
     NotDataUrl
     /// No comma separates the media type from the body. A comma after `#` does not count.
     MissingComma
-    /// The media type with its parameters is longer than 8192 bytes.
+    /// More than 8192 bytes are between `data:` and the comma.
     MediaTypeTooLong
     /// `at` is the byte offset in the URL of the first character that does not fit, or the end of
     /// the body if characters are missing.
@@ -48,7 +48,7 @@ pub enum BuildError {
     /// `params[index]` has an empty name or value, a character that is not allowed, or the name of
     /// an earlier parameter.
     InvalidParam { index: u64 }
-    /// The media type with its parameters is longer than 8192 bytes.
+    /// More than 8192 bytes are between `data:` and the comma.
     MediaTypeTooLong
 }
 
@@ -188,13 +188,15 @@ priv fn serialize_head(url: str, from: u64, comma: u64) -> str {
     out.trim()
 }
 
-/// `head` without a `;base64` at its end. There can be spaces after the `;`.
+/// `head` without a `;base64` at its end. There can be spaces before and after the `;`.
 priv fn strip_base64(head: str) -> view str {
     let len = head.len()
     if len < 7 || !std.text.eq_ignore_ascii_case(head[len - 6..], "base64") { return head }
     let rest: view str = head[..len - 6]
     rest = rest.trim_end_view()
-    if rest.ends_with(";") { rest[..rest.len() - 1] } else { head }
+    if !rest.ends_with(";") { return head }
+    rest = rest[..rest.len() - 1]
+    rest.trim_end_view()
 }
 
 /// The type with its subtype, and the parameters. `text` must come from `serialize_head`.
