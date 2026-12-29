@@ -65,9 +65,10 @@ RFC 2397 has other rules. For example, it allows percent escapes in parameter va
 | `NotDataUrl` | The text does not start with `data:`. |
 | `MissingComma` | No comma comes before the end or the fragment. |
 | `MediaTypeTooLong` | More than 8192 bytes are between `data:` and the comma. |
-| `InvalidBase64 { at }` | The base64 is broken at the byte offset `at` in the URL. |
+| `InvalidBase64 { at }` | At the byte offset `at` in the URL is a character that is not base64, or the first `=` of wrong padding. |
+| `IncompleteBase64` | The base64 ends after the first character of a group of 4. |
 
-An error never contains text from the URL. The memory that `parse` uses is at most about twice the length of the URL, plus a fixed amount.
+`"$e"` is a message that says what is wrong and what is allowed. It never contains text from the URL. The memory that `parse` uses is at most about twice the length of the URL, plus a fixed amount.
 
 ## Build a URL
 
@@ -77,9 +78,10 @@ pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { B
 
 Pass parameters separately, for example `[bdata_uri.Param { name: "charset", value: "utf-8" }]`. The body is always written as base64.
 
-- The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other characters fail with `InvalidMediaType` or `InvalidParam { index }`, because browsers do not decode escapes in this part of the URL.
-- An empty value or a name that occurs twice also fails with `InvalidParam`.
+- The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other characters fail, because browsers do not decode escapes in this part of the URL.
+- An empty name or value fails too, and so does a name that occurs twice.
 - The limit of 8192 bytes applies here too. It includes `;base64`.
+- `BuildError` is `InvalidMediaType`, `InvalidParamName { index }`, `InvalidParamValue { index }`, `DuplicateParam { index }` or `MediaTypeTooLong`. `index` is the place in `params`.
 
 If the URL goes into an HTML page, consider `html.Url.from_data` from the official `html` package. It accepts only some image, font and audio types and WebAssembly, without parameters. `build` accepts every type, also those that can run scripts, such as `text/html` and `image/svg+xml`.
 

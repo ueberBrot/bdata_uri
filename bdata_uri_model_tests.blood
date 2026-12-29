@@ -27,7 +27,6 @@ priv fn model_parse(url: str) -> Content fails { ParseError } {
 
     if chars.len() < 5 || lower(text_of(chars[..5])) != "data:" { fail .NotDataUrl }
     let hash = index_of(chars, '#')
-    if hash < chars.len() { end = chars[hash].at }
 
     // Fetch: everything between the scheme and the fragment, split at the first comma.
     let input = url_serialize(chars, 5, hash)
@@ -39,7 +38,7 @@ priv fn model_parse(url: str) -> Content fails { ParseError } {
     let body = percent_decode_all(input[comma + 1..])
     let bytes: Vec<u8> = []
     if without_marker(mime) is .Some(rest) {
-        bytes = forgiving_base64(body, end)?
+        bytes = forgiving_base64(body)?
         mime = rest.clone()
     } else {
         for b in body { bytes.push(b.value) }
@@ -96,8 +95,8 @@ priv fn without_marker(mime: str) -> Option<str> {
     .Some(mime[..end - 1].clone())
 }
 
-/// Infra, "forgiving-base64 decode". `end` is the offset of the end of the body.
-priv fn forgiving_base64(body: Vec<Byte>, end: u64) -> Vec<u8> fails { ParseError } {
+/// Infra, "forgiving-base64 decode".
+priv fn forgiving_base64(body: Vec<Byte>) -> Vec<u8> fails { ParseError } {
     let data: Vec<Byte> = []
     for b in body {
         if !has("\t\n\u{c}\r ", b.value) { data.push(b) }
@@ -113,7 +112,7 @@ priv fn forgiving_base64(body: Vec<Byte>, end: u64) -> Vec<u8> fails { ParseErro
         if number == 64 { fail .InvalidBase64(b.at) }
         for weight in [32u64, 16, 8, 4, 2, 1] { bits.push(number / weight % 2 == 1) }
     }
-    if data.len() % 4 == 1 { fail .InvalidBase64(end) }
+    if data.len() % 4 == 1 { fail .IncompleteBase64 }
     let out: Vec<u8> = []
     for i in 0..bits.len() / 8 { out.push(byte_of(bits, i * 8)) }
     out
@@ -195,9 +194,6 @@ priv fn model_content_type(c: Content) -> str {
 /// The characters that `build` allows, from the README.
 priv const URL_TOKEN: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!$%&'*+-.^_`|~"
 
-/// The error for a parameter that `build` refuses.
-priv fn param_error(index: u64) -> BuildError { .InvalidParam { index } }
-
 priv fn model_build(media_type: str, body: [u8], params: [Param]) -> str fails { BuildError } {
     let at: u64 = 0
     let kind = take_until(media_type, mut at, "/")
@@ -209,7 +205,9 @@ priv fn model_build(media_type: str, body: [u8], params: [Param]) -> str fails {
     for i in 0..params.len() {
         let name = lower(params[i].name)
         let value = params[i].value.clone()
-        if !only(name, URL_TOKEN) || !only(value, URL_TOKEN) || names.contains(name) { fail param_error(i) }
+        if !only(name, URL_TOKEN) { fail .InvalidParamName(i) }
+        if !only(value, URL_TOKEN) { fail .InvalidParamValue(i) }
+        if names.contains(name) { fail .DuplicateParam(i) }
         head.push(";$name=$value")
         names.push(name)
     }
@@ -551,14 +549,9 @@ priv fn classes_of(url: str, result: Result<(Content, str), ParseError>) -> Vec<
         .Err(.MissingComma) => out.push("no comma"),
         .Err(.MediaTypeTooLong) => {}
         .Err(.InvalidBase64 { at }) => out.push(
-            if at == url.len() || url.byte(at) == '#' || url.byte(at) <= ' ' {
-                "a missing character"
-            } else if url.byte(at) == '=' {
-                "wrong padding"
-            } else {
-                "a wrong character"
-            }
+            if url.byte(at) == '=' { "wrong padding" } else { "a wrong character" }
         ),
+        .Err(.IncompleteBase64) => out.push("a missing character"),
     }
     out
 }
@@ -727,7 +720,11 @@ test "build names the first wrong parameter" {
         let want = try model_build(media_type, b"hi", params)
         reach.sometimes("no error", want.is_ok() && params.len() > 4)
         reach.sometimes("a wrong media type", want == .Err(.InvalidMediaType))
-        for i in 0..5 { reach.sometimes("params[$i] is wrong", want == .Err(param_error(i))) }
+        for i in 0..5 {
+            reach.sometimes("params[$i] has a wrong name", want == .Err(.InvalidParamName(i)))
+            reach.sometimes("params[$i] has a wrong value", want == .Err(.InvalidParamValue(i)))
+            if i > 0 { reach.sometimes("params[$i] has an earlier name", want == .Err(.DuplicateParam(i))) }
+        }
         (try build(media_type, b"hi", params)) == want
     }
     reach.assert_all()

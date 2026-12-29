@@ -87,7 +87,7 @@ test "the fragment is ignored" {
     assert read("data:a/b,x#y,z") == "a/b x"
     assert read("data:a/b;base64,aGk=#!") == "a/b hi"
     assert read("data:a/b,x%23y?z") == "a/b x#y?z"
-    assert read("data:a/b#,x") == "ParseError.MissingComma"
+    assert read("data:a/b#,x") == "${ParseError.MissingComma}"
 }
 
 test "spaces before a semicolon are ignored in the media type" {
@@ -142,13 +142,10 @@ test "broken base64 fails with its place in the URL" {
         ("data:;base64,aG!k", 15),
         ("data:;base64,aG-_", 15),
         ("data:;base64,aGké", 16),
-        // One character is too short, wherever it is.
-        ("data:;base64,a", 14),
-        ("data:;base64,aGkhI #f", 19),
-        ("data:;base64,a\n", 14),
-        // Padding of a wrong length or before the end.
+        // For padding of a wrong length or before the end, the first `=` counts.
         ("data:;base64,=", 13),
         ("data:;base64,aG=", 15),
+        ("data:;base64,a===", 14),
         ("data:;base64,aGk==", 16),
         ("data:;base64,aGkh=", 17),
         ("data:;base64,aG==aG==", 15),
@@ -161,6 +158,47 @@ test "broken base64 fails with its place in the URL" {
     }
 }
 
+test "base64 with a single character in the last group fails" {
+    for body in ["a", "aGkhI", "aGkhI #f", "a\n", "%61"] {
+        assert (try parse("data:;base64,$body")).err() == .Some(.IncompleteBase64)
+    }
+}
+
+test "each parse error says what is wrong" {
+    let cases: Vec<(str, str)> = [
+        ("http://a", "not a data URL; it must start with `data:`"),
+        ("data:x", "no comma after `data:`; a comma must separate the media type from the body, before any `#`"),
+        (
+            "data:${std.text.repeat("x", 8193)},",
+            "too long before the comma; at most 8192 bytes can be between `data:` and the comma",
+        ),
+        (
+            "data:;base64,a-b",
+            "invalid base64 at byte 14; it can have A-Z, a-z, 0-9, `+` and `/`, and `=` only to fill the last group of 4",
+        ),
+        ("data:;base64,a", "incomplete base64; the last group has 1 character and needs at least 2"),
+    ]
+    for case in cases { assert read(case.0) == case.1 }
+}
+
+test "each build error says what is wrong" {
+    let allowed = "A-Z, a-z, 0-9 and !$%&'*+-.^_`|~"
+    let cases: Vec<(BuildError, str)> = [
+        (
+            .InvalidMediaType,
+            "invalid media type; write it as type/subtype with only $allowed, and pass parameters in `params`",
+        ),
+        (.InvalidParamName(2), "invalid name in params[2]; it can't be empty and can have only $allowed"),
+        (.InvalidParamValue(0), "invalid value in params[0]; it can't be empty and can have only $allowed"),
+        (.DuplicateParam(1), "params[1] has the name of an earlier parameter; names must be unique, and case does not matter"),
+        (
+            .MediaTypeTooLong,
+            "media type and parameters too long; at most 8192 bytes can be between `data:` and the comma",
+        ),
+    ]
+    for case in cases { assert "${case.0}" == case.1 }
+}
+
 test "base64 can lack padding and contain whitespace" {
     for body in ["YQ==", "YQ", "YR", "YQ%3D%3d", " Y Q = = ", "%20Y%09Q%0A%0C%0D=="] {
         assert read("data:a/b;base64,$body") == "a/b a"
@@ -171,8 +209,8 @@ test "an error does not repeat the URL" {
     let url = std.text.repeat("secret", 1000)
     for text in [url.clone(), "data:$url", "data:$url$url,", "data:;base64,$url!"] {
         let message = read(text)
-        assert message.starts_with("ParseError.")
-        assert message.len() < 40
+        assert !message.contains("secret")
+        assert message.len() < 130
     }
 }
 
@@ -259,11 +297,11 @@ test "build refuses a media type that parse would read differently" {
 test "build refuses a parameter that parse would read differently" {
     let good = Param { name: "x", value: "1" }
     for bad in ["", "a b", "a,b", "a;b", "a=b", "a#b", "a\"", "é", "a\n"] {
-        assert (try build("a/b", b"", [Param { name: bad.clone(), value: "1" }])).err() == .Some(.InvalidParam(0))
+        assert (try build("a/b", b"", [Param { name: bad.clone(), value: "1" }])).err() == .Some(.InvalidParamName(0))
         assert (try build("a/b", b"", [good.clone(), Param { name: "y", value: bad.clone() }])).err()
-            == .Some(.InvalidParam(1))
+            == .Some(.InvalidParamValue(1))
     }
-    assert (try build("a/b", b"", [good.clone(), Param { name: "X", value: "2" }])).err() == .Some(.InvalidParam(1))
+    assert (try build("a/b", b"", [good.clone(), Param { name: "X", value: "2" }])).err() == .Some(.DuplicateParam(1))
 }
 
 priv fn any_token(mut t: std.Tape) -> str {

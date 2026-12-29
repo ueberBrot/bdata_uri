@@ -26,8 +26,8 @@ pub struct Content {
     pub body: Vec<u8>
 }
 
-/// Why `parse` refused a URL.
-@derive(Copy, Eq, Show)
+/// Why `parse` refused a URL. The message (`Show`) never contains text from the URL.
+@derive(Copy, Eq)
 pub enum ParseError {
     /// The text does not start with `data:`.
     NotDataUrl
@@ -35,21 +35,51 @@ pub enum ParseError {
     MissingComma
     /// More than 8192 bytes are between `data:` and the comma.
     MediaTypeTooLong
-    /// `at` is the byte offset in the URL of the first character that does not fit, or the end of
-    /// the body if characters are missing.
+    /// The body has a character that is not base64, or its `=` padding has the wrong length or place.
+    /// `at` is the byte offset in the URL of that character, or of the first `=`.
     InvalidBase64 { at: u64 }
+    /// The base64 body ends after the first character of a group of 4, so part of it is missing.
+    IncompleteBase64
 }
 
-/// Why `build` refused its arguments.
-@derive(Copy, Eq, Show)
+impl Show for ParseError {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .NotDataUrl => "not a data URL; it must start with `data:`",
+            .MissingComma => "no comma after `data:`; a comma must separate the media type from the body, before any `#`",
+            .MediaTypeTooLong => "too long before the comma; at most $MAX_MEDIA_TYPE bytes can be between `data:` and the comma",
+            .InvalidBase64 { at } => "invalid base64 at byte $at; it can have A-Z, a-z, 0-9, `+` and `/`, and `=` only to fill the last group of 4",
+            .IncompleteBase64 => "incomplete base64; the last group has 1 character and needs at least 2",
+        })
+    }
+}
+
+/// Why `build` refused its arguments. The message (`Show`) never contains text from them.
+@derive(Copy, Eq)
 pub enum BuildError {
     /// The media type is not of the form `type/subtype`, or has a character that is not allowed.
     InvalidMediaType
-    /// `params[index]` has an empty name or value, a character that is not allowed, or the name of
-    /// an earlier parameter.
-    InvalidParam { index: u64 }
+    /// The name of `params[index]` is empty or has a character that is not allowed.
+    InvalidParamName { index: u64 }
+    /// The value of `params[index]` is empty or has a character that is not allowed.
+    InvalidParamValue { index: u64 }
+    /// `params[index]` has the name of an earlier parameter. Case does not matter.
+    DuplicateParam { index: u64 }
     /// More than 8192 bytes are between `data:` and the comma.
     MediaTypeTooLong
+}
+
+impl Show for BuildError {
+    fn show(x: Self, mut s: str) {
+        let allowed = "A-Z, a-z, 0-9 and !$%&'*+-.^_`|~"
+        s.push(match x {
+            .InvalidMediaType => "invalid media type; write it as type/subtype with only $allowed, and pass parameters in `params`",
+            .InvalidParamName { index } => "invalid name in params[$index]; it can't be empty and can have only $allowed",
+            .InvalidParamValue { index } => "invalid value in params[$index]; it can't be empty and can have only $allowed",
+            .DuplicateParam { index } => "params[$index] has the name of an earlier parameter; names must be unique, and case does not matter",
+            .MediaTypeTooLong => "media type and parameters too long; at most $MAX_MEDIA_TYPE bytes can be between `data:` and the comma",
+        })
+    }
 }
 
 /// Reads a `data:` URL.
@@ -142,9 +172,10 @@ pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { B
         let param = params[i]
         // Checked here too, so that the search for equal names stays short.
         if out.len() > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
-        if !is_url_token(param.name) || !is_url_token(param.value) { fail .InvalidParam(i) }
+        if !is_url_token(param.name) { fail .InvalidParamName(i) }
+        if !is_url_token(param.value) { fail .InvalidParamValue(i) }
         for earlier in params[..i] {
-            if std.text.eq_ignore_ascii_case(earlier.name, param.name) { fail .InvalidParam(i) }
+            if std.text.eq_ignore_ascii_case(earlier.name, param.name) { fail .DuplicateParam(i) }
         }
         out.push(";")
         out.push(std.text.ascii_lower_str(param.name))
@@ -299,7 +330,10 @@ priv fn decode_base64(url: str, from: u64, end: u64) -> Vec<u8> fails { ParseErr
         }
     }
     let body = std.enc.base64_decode_vec_with(chars, .StandardNoPad, .Lenient) catch {
-        std.Malformed { at } => fail .InvalidBase64(offset_of(url, from, end, at))
+        std.Malformed { at } => {
+            if at == chars.len() { fail .IncompleteBase64 }
+            fail .InvalidBase64(offset_of(url, from, end, at))
+        }
     }
     // `.Lenient` stops at the first `=`, but padding is allowed only at the end.
     let pad = chars.find_index({ b => b == '=' })
