@@ -226,16 +226,16 @@ test "the memory is in proportion to the URL" {
     assert heap_bytes_of("data:a/b,$long") < 1_010_000
     assert heap_bytes_of("data:a/b,$long%") < 1_010_000
     assert heap_bytes_of("data:a/b,${std.text.repeat("%41", 250_000)}") < 260_000
-    // Only the result.
+    // About the size of the result, with or without line breaks and escapes.
     assert heap_bytes_of("data:;base64,$long") < 760_000
     assert heap_bytes_of("data:;base64,$long!") < 760_000
-    // The cleaned base64 too.
-    assert heap_bytes_of("data:;base64,$long\n#") < 1_760_000
+    assert heap_bytes_of("data:;base64,$long\n#") < 760_000
+    assert heap_bytes_of("data:;base64,${std.text.repeat("aGkh\n%61Gkh", 100_000)}") < 910_000
     assert heap_bytes_of("data:$long") < 1000
     let params = ""
     for i in 0..1100 { params.push(";$i=") ; params.push("v") }
     assert params.len() < 8192
-    assert heap_bytes_of("data:$params,") < 1_000_000
+    assert heap_bytes_of("data:$params,") < 400_000
 }
 
 /// Traps if `parse` needs many more steps than it has to for the URLs below.

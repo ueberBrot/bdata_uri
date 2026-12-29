@@ -364,6 +364,9 @@ test "any character at any place" {
         "data:;x=1;X=2,%41 b?c#d",
         "DATA: a/b;x= y ?z,w",
         "data:/a,b",
+        // The usual form, which `parse` reads in a faster way.
+        "data:Text/x;Name=a;base64,aGk=",
+        "data:;base64,aGk=",
     ]
     for url in urls {
         for at in 0..url.len() + 1 {
@@ -400,8 +403,8 @@ test "all short base64 bodies" {
 }
 
 test "all short percent escapes" {
-    for text in all_runs(["%", "4", "f", "g", "\n", " ", "?"], 5) { assert_like_model("data:,$text") }
-    for text in all_runs(["%", "6", "1", "\r", "G", "\u{1}"], 5) { assert_like_model("data:;base64,$text#") }
+    for text in all_runs(["%", "4", "0", "f", "g", "\n", " ", "?"], 5) { assert_like_model("data:,$text") }
+    for text in all_runs(["%", "6", "1", "0", "\r", "G", "\u{1}"], 5) { assert_like_model("data:;base64,$text#") }
 }
 
 test "one odd part at any place of a long body" {
@@ -424,7 +427,7 @@ priv const ODD_PARTS: Vec<str> = [
 
 test "one odd part next to the edge of a block" {
     // `std` takes a body in blocks of 16 to 4096 bytes.
-    let edges: Vec<(u64, Vec<u64>)> = [(300, [8, 16, 24, 32, 48, 64, 96, 128, 256]), (4200, [1024, 4096])]
+    let edges: Vec<(u64, Vec<u64>)> = [(300, [8, 16, 24, 32, 48, 64, 96, 128, 256]), (4200, [512, 1024, 4096])]
     for (size, places) in edges {
         let text = std.text.repeat("aGkhbG9u", size / 8)
         let len = text.len()
@@ -435,6 +438,115 @@ test "one odd part next to the edge of a block" {
                     assert_like_model("data:,$body")
                     assert_like_model("data:;base64,$body")
                 }
+            }
+        }
+    }
+}
+
+test "two odd parts next to the edges of the copied parts" {
+    // After the first odd part, a body is copied in parts of 512 bytes, and base64 to a buffer of 4352.
+    let text = std.text.repeat("aGkhbG9u", 700)
+    for first in ["\n", "%"] {
+        for edge in [512u64, 1024, 4096, 4352] {
+            for at in edge - 2..=edge + 1 {
+                for part in ODD_PARTS {
+                    let body = "$first${text[..at]}$part${text[at..]}"
+                    assert_like_model("data:,$body")
+                    assert_like_model("data:;base64,$body")
+                }
+            }
+        }
+    }
+}
+
+test "many odd parts" {
+    // More than 128 in 512 bytes are handled in a different way.
+    for size in [0u64, 1, 2, 3, 4, 5, 8, 63, 64] {
+        let plain = std.text.repeat("aGkhbG9u", 8)
+        for part in ODD_PARTS {
+            let unit = "${plain[..size]}$part"
+            let body = std.text.repeat(unit, 1200 / unit.len())
+            for ending in ["", "%", "\n", "!", "=", "#$body"] {
+                assert_like_model("data:,\n$body$ending")
+                assert_like_model("data:;base64,$body$ending")
+            }
+        }
+    }
+    for count in 126..=131 {
+        for part in ODD_PARTS {
+            let body = "\n${std.text.repeat("a%2B", count - 1)}$part${std.text.repeat("a", 600)}"
+            assert_like_model("data:,$body%")
+            assert_like_model("data:;base64,$body")
+        }
+    }
+}
+
+/// `count` lines of `len` base64 characters, each with `gap` after it.
+priv fn lines_of(count: u64, len: u64, gap: str) -> str {
+    let text = std.text.repeat("aGkhbG9u", len / 8 + 2)
+    let out = ""
+    for i in 0..count { out.push("${text[i % 8..i % 8 + len]}$gap") }
+    out
+}
+
+/// What can be between the lines of a base64 body. Only the first few are short enough for the fastest
+/// way.
+priv const GAPS: Vec<str> = [
+    "\n", "\r\n", "%0A", "%0D%0A", "\n       ", "\n        ", "%0D%0A   ", " ", "\t%0a%20", "",
+]
+
+test "base64 in lines of every length" {
+    for gap in GAPS {
+        for len in 1..=258 {
+            if len > 130 && len < 254 { continue }
+            // One is longer than the buffer of 4352 bytes.
+            let count = if len == 76 { 13_000 / len } else { 130 / len + 2 }
+            let body = lines_of(count, len, gap)
+            for ending in ["", "aA==", "!"] { assert_like_model("data:;base64,$body$ending") }
+        }
+    }
+}
+
+test "one odd part in a body of base64 lines" {
+    for gap in ["\n", "%0D%0A"] {
+        for len in [63u64, 76] {
+            let line = len + gap.len()
+            // The buffer has 4352 bytes.
+            let body = lines_of(4800 / len, len, gap)
+            for row in [0u64, 4352 / len, 4800 / len - 1] {
+                for column in [0u64, len - 1, len] {
+                    let at = row * line + column
+                    for part in ODD_PARTS { assert_like_model("data:;base64,${body[..at]}$part${body[at..]}") }
+                    // A line that is too short.
+                    assert_like_model("data:;base64,${body[..at]}${body[at + 1..]}")
+                }
+            }
+        }
+    }
+}
+
+test "padding next to the end of the buffer" {
+    let text = std.text.repeat("aGkhbG9u", 520)
+    for len in 4088..=4100 {
+        for padding in ["", "=", "==", "\n=", "=%3D"] {
+            for rest in ["${std.text.repeat(" ", 600)}#", std.text.repeat("%20", 200), "${std.text.repeat(" ", 600)}a"] {
+                assert_like_model("data:;base64, ${text[..len]}$padding$rest")
+            }
+        }
+    }
+}
+
+test "one odd character at the end of the lines that fill the buffer" {
+    for len in [64u64, 76] {
+        let body = lines_of(5600 / len, len, "\n")
+        for row in 4352 / len - 3..=4352 / len + 1 {
+            for at in row * (len + 1) + len - 5..row * (len + 1) + len {
+                for char in [" ", "\r", "\n", "=", "#", "!", "%", "\u{b}"] {
+                    assert_like_model("data:;base64,${body[..at]}$char${body[at + 1..]}")
+                }
+                // An escape instead of 3 characters, also around the line break.
+                assert_like_model("data:;base64,${body[..at]}%41${body[at + 3..]}")
+                assert_like_model("data:;base64,${body[..at]}%\n41${body[at + 4..]}")
             }
         }
     }
@@ -627,6 +739,33 @@ priv fn any_long_body(mut t: std.Tape) -> str {
     out
 }
 
+/// Base64 in lines, with up to 3 changes.
+priv fn any_lines(mut t: std.Tape) -> str {
+    let len = if t.bool() { 76 } else { t.uint_span(1, 140) }
+    let gap = any_of(mut t, GAPS)
+    let out = lines_of(t.pick(12_000 / len), len, gap)
+    out.push(any_of(mut t, ["", "", "aA==", "aGk=", "aGk", "aA\n==", "a", "aGk=%0A"]))
+    for _ in 0..t.pick(4) {
+        let at = out.floor_char_boundary(t.pick(out.len() + 1))
+        let rest = out.floor_char_boundary(std.num.min(out.len(), at + t.pick(3)))
+        out = "${out[..at]}${any_of(mut t, ODD_PARTS)}${out[rest..]}"
+    }
+    out
+}
+
+test "any base64 in lines" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let url = "data:;base64,${any_lines(mut t)}"
+        let want = expected(url)
+        reach.sometimes("more than a buffer", want.is_ok() && url.len() > 5000)
+        let error_at = if want is .Err(.InvalidBase64 { at }) { at } else { 0 }
+        reach.sometimes("an error after a buffer", error_at > 5000)
+        parsed(url) == want
+    }
+    reach.assert_all()
+}
+
 test "any long body" {
     let reach = verify.ReachTracker.new()
     verify.property(seed: 9, trials: 5000) { mut t =>
@@ -680,6 +819,21 @@ test "tabs and line breaks change nothing but the offset" {
     }
 }
 
+test "a line break in the head changes nothing" {
+    verify.property(seed: 10, trials: 5000) { mut t =>
+        // Usual heads are read in a faster way, but not with a line break.
+        let head = any_of(mut t, ["", "a/b", "image/SVG+xml", "a/", "/", "a"])
+        for _ in 0..t.pick(24) {
+            head.push(any_of(mut t, [";", ";", ";", "; ", ";;", "; ;"]))
+            head.push(any_of(mut t, ["a", "A", "b", "C", "c", "d-e", "D-E", "base64", ""]))
+            head.push(any_of(mut t, ["=1", "=2", "=Utf-8", "=", ""]))
+        }
+        head.push(any_of(mut t, ["", ";base64", ";BASE64", "; base64"]))
+        let url = "data:$head,aGk="
+        parsed(url) == expected(url) && parsed("data:\n$head,aGk=") == parsed(url)
+    }
+}
+
 test "a fragment changes nothing" {
     verify.property(seed: 3, trials: 1000) { mut t =>
         // Spaces at the end would become a part of the body.
@@ -725,6 +879,18 @@ test "a content type gives the same media type and parameters again" {
         if parse_mime(content_type) != .Some((content.media_type.clone(), content.params.clone())) { return false }
         // A URL escapes the quotes after a `?`.
         content_type.contains("?") || (try parse("data:$content_type,")).ok() == .Some(Content { body: [], ..content })
+    }
+}
+
+test "content_type quotes a value with any character that needs it" {
+    let content = Content { media_type: "a/b", params: [Param { name: "x", value: "" }], body: [] }
+    assert content.content_type() == model_content_type(content)
+    for c in 0u8..128 {
+        let char = std.text.from_utf8_lossy([c])
+        for value in [char.clone(), "${char}x", "x$char"] {
+            content.params[0].value = value.clone()
+            assert content.content_type() == model_content_type(content)
+        }
     }
 }
 
@@ -777,6 +943,25 @@ test "build allows the same characters everywhere" {
     }
 }
 
+test "one name occurs twice among many" {
+    for count in [2u64, 15, 16, 17, 18, 40] {
+        let names: Vec<str> = ["Name$i" for i in 0..count]
+        for second in [1u64, 14, 15, 16, 17, 39] {
+            if second >= count { continue }
+            for first in 0..second {
+                let params: Vec<Param> = [Param { name: name.clone(), value: "v" } for name in names]
+                params[second].name = "nAME$first"
+                std.test.assert_eq("$first and $second", (try build("a/b", b"", params)).err(), .Some(.DuplicateParam(second)))
+                let head = "a/b"
+                for param in params { head.push(";${param.name}=${param.value}") }
+                assert_like_model("data:$head,")
+                assert_like_model("data:$head ,")
+                assert parse("data:$head,")?.params.len() == count - 1
+            }
+        }
+    }
+}
+
 test "build names the first wrong parameter" {
     let reach = verify.ReachTracker.new()
     verify.property(seed: 7, trials: 2000) { mut t =>
@@ -817,6 +1002,18 @@ test "build writes at most 8192 bytes between the scheme and the comma" {
             let error = (try build(media_type, b"hi", params)).err()
             std.test.assert_eq("$len bytes", error, if len > 8192 { .Some(.MediaTypeTooLong) } else { .None })
         }
+    }
+}
+
+test "build does not look at a parameter after 8192 bytes" {
+    // `data:` counts here.
+    for len in 8180u64..=8195 {
+        let want: BuildError = if len + 5 > 8192 { .MediaTypeTooLong } else { .InvalidParamName(0) }
+        assert (try build(text_of_len(len, "a/", "b", ""), b"", [Param { name: "", value: "1" }])).err() == .Some(want)
+
+        let long = Param { name: "x", value: text_of_len(len - 6, "", "v", "") }
+        let want: BuildError = if len + 5 > 8192 { .MediaTypeTooLong } else { .DuplicateParam(1) }
+        assert (try build("a/b", b"", [long, Param { name: "X", value: "1" }])).err() == .Some(want)
     }
 }
 

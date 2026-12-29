@@ -96,35 +96,25 @@ impl Show for BuildError {
 /// - Spaces and control characters around the URL, tabs and line breaks anywhere in it, and a
 ///   fragment (`#` and what follows) are ignored.
 ///
-/// The memory it uses is at most about twice the length of `url`, plus a fixed amount. Base64 without
-/// whitespace and escapes is decoded straight from `url`, and needs memory only for the result.
+/// The memory it uses is at most about the length of `url`, plus a fixed amount.
 pub fn parse(url: str) -> Content fails { ParseError } {
     let bytes: [u8] = url
-    let at = url.skip_bytes(0, { b => b <= ' ' })
-    let end = std.num.max(at, url.rskip_bytes(url.len(), { b => b <= ' ' }))
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] <= ' ' { end -= 1 }
+    let at: u64 = 0
+    while at < end && bytes[at] <= ' ' { at += 1 }
     for expected in b"data:" {
         at = skip_breaks(bytes[..end], at)
         if at == end || std.text.ascii_lower(bytes[at]) != expected { fail .NotDataUrl }
         at += 1
     }
-    end = std.text.find_byte_in(url, at, end, '#')
-    let comma = std.text.find_byte_in(url, at, end, ',')
-    if comma == end { fail .MissingComma }
-    if comma - at > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
-
-    let head = serialize_head(bytes[at..comma])
-    let media_type = strip_base64(head)
-    let body = if media_type.len() < head.len() {
-        decode_base64(bytes[..end], comma + 1)?
+    let head = if move parse_plain_head(url, at, end) is .Some(head) { head } else { parse_head(url, at, end)? }
+    let body = if head.base64 {
+        decode_base64(bytes[..end], head.end + 1)?
     } else {
-        decode_text(bytes[comma + 1..end])
+        decode_text(bytes[..end], head.end + 1)
     }
-    let (essence, params) = if media_type.starts_with(";") {
-        parse_media_type("text/plain$media_type")
-    } else {
-        parse_media_type(media_type)
-    } ?? ("text/plain", [Param { name: "charset", value: "US-ASCII" }])
-    Content { media_type: essence, params, body }
+    Content { media_type: head.media_type, params: head.params, body }
 }
 
 /// The value of the parameter `name`, or `.None`. The case of `name` does not matter.
@@ -165,44 +155,177 @@ pub fn Content.content_type(c: Content) -> str {
 ///
 /// `build` accepts types that can run scripts, such as `text/html` and `image/svg+xml`.
 pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { BuildError } {
-    let slash = std.text.find_byte_in(media_type, 0, media_type.len(), '/')
-    if slash == media_type.len() || !is_url_token(media_type[..slash]) || !is_url_token(media_type[slash + 1..]) {
+    let slash = token_end(media_type, 0)
+    if slash == 0 || slash == media_type.len() || media_type.byte(slash) != '/' || !is_url_token(media_type[slash + 1..]) {
         fail .InvalidMediaType
     }
-    let out = "data:"
-    out.push(std.text.ascii_lower_str(media_type))
-    for i in 0..params.len() {
-        let param = params[i]
-        // Checked here too, so that the search for equal names stays short.
-        if out.len() > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
-        if !is_url_token(param.name) { fail .InvalidParamName(i) }
-        if !is_url_token(param.value) { fail .InvalidParamValue(i) }
-        for earlier in params[..i] {
-            if std.text.eq_ignore_ascii_case(earlier.name, param.name) { fail .DuplicateParam(i) }
-        }
+    // The length between `data:` and the comma.
+    let len = media_type.len() + 7
+    if !params.is_empty() { len += check_params(params, media_type.len())? }
+    if len > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
+
+    let out = std.text.with_capacity(len + 6 + (body.len() + 2) / 3 * 4)
+    out.push("data:")
+    push_lower(mut out, media_type)
+    for param in params {
         out.push(";")
-        out.push(std.text.ascii_lower_str(param.name))
+        push_lower(mut out, param.name)
         out.push("=")
         out.push(param.value)
     }
-    out.push(";base64")
-    if out.len() - 5 > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
-    out.push(",")
+    out.push(";base64,")
     std.enc.push_base64(mut out, body, body.len(), .Standard)
     out
+}
+
+/// Refuses parameters that would be read differently, and returns their length in the URL. `before` is
+/// the length of the media type.
+priv fn check_params(params: [Param], before: u64) -> u64 fails { BuildError } {
+    let names = std.BTreeSet.new<str>()
+    let len: u64 = 0
+    for i in 0..params.len() {
+        let param = params[i]
+        // Checked here too, so that `names` stays small.
+        if before + len + 5 > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
+        if !is_url_token(param.name) { fail .InvalidParamName(i) }
+        if !is_url_token(param.value) { fail .InvalidParamValue(i) }
+        if !is_new_name(params[..i], param.name, mut names) { fail .DuplicateParam(i) }
+        len += param.name.len() + param.value.len() + 2
+    }
+    len
 }
 
 /// The first position from `from` without a tab or a line break. URL parsers ignore these.
 priv fn skip_breaks(bytes: [u8], from: u64) -> u64 {
     let at = from
-    while at < bytes.len() && (bytes[at] == '\t' || bytes[at] == '\n' || bytes[at] == '\r') { at += 1 }
+    while at < bytes.len() && is_break(bytes[at]) { at += 1 }
     at
 }
 
-/// The part before the comma, trimmed, with the characters escaped that a URL parser escapes. The
-/// result has only characters from space to `~`.
+priv fn is_break(b: u8) -> bool { b == '\t' || b == '\n' || b == '\r' }
+
+/// `std.text.is_ascii_space` as a table, which is faster.
+priv const SPACE: [bool; 256] = ascii_spaces()
+
+priv fn ascii_spaces() -> [bool; 256] {
+    let out: [bool; 256] = [false; 256]
+    for i in 0..256 { out[i] = std.text.is_ascii_space(i.to_u8()) }
+    out
+}
+
+priv fn is_space(b: u8) -> bool { SPACE[b.to_u64()] }
+
+/// The part of a URL between `data:` and the comma.
+priv struct Head {
+    media_type: str
+    params: Vec<Param>
+    base64: bool
+    /// The position of the comma.
+    end: u64
+}
+
+/// `parse_head` in one pass and without a copy, for the usual heads. It returns `.None` if there is an
+/// error, more than a few parameters, or a character that is not of a token, such as a quote.
+priv fn parse_plain_head(url: str, from: u64, url_end: u64) -> Option<Head> {
+    let bytes: [u8] = url
+    let end = std.num.min(url_end, from + MAX_MEDIA_TYPE + 1)
+    let media_type = "text/plain"
+    let at = from
+    if at < end && bytes[at] != ';' && bytes[at] != ',' {
+        let slash = token_end(bytes[..end], at)
+        if slash == from || slash == end || bytes[slash] != '/' { return .None }
+        at = token_end(bytes[..end], slash + 1)
+        if at == slash + 1 { return .None }
+        media_type = lowercase(url[from..at].clone())
+    }
+    let params: Vec<Param> = []
+    let last = at
+    let base64 = false
+    while at < end && bytes[at] == ';' {
+        last = at
+        let start = at + 1
+        while start < end && bytes[start] == ' ' { start += 1 }
+        at = token_end(bytes[..end], start)
+        if at == end || params.len() == FEW { return .None }
+        if bytes[at] == '=' {
+            let equals = at
+            at = token_end(bytes[..end], equals + 1)
+            if equals > start && at > equals + 1 {
+                let name: view str = url[start..equals]
+                if !has_name(params, name) {
+                    params.push(Param { name: lowercase(name.to_owned()), value: url[equals + 1..at].clone() })
+                }
+            }
+        } else if bytes[at] == ',' {
+            base64 = is_base64(bytes[start..at])
+        }
+    }
+    if at == end || bytes[at] != ',' { return .None }
+    if at == from || (base64 && last == from) { params.push(Param { name: "charset", value: "US-ASCII" }) }
+    .Some(Head { media_type, params, base64, end: at })
+}
+
+/// Up to this number of parameters, `has_name` is faster than a set of the names.
+priv const FEW: u64 = 16
+
+priv fn has_name(params: [Param], name: str) -> bool {
+    for param in params {
+        if std.text.eq_ignore_ascii_case(param.name, name) { return true }
+    }
+    false
+}
+
+/// Whether no parameter in `params` has the name `name`. If there are more than a few, `names` has
+/// their names in lowercase, so that the search stays short.
+priv fn is_new_name(params: [Param], name: str, mut names: std.BTreeSet<str>) -> bool {
+    if params.len() < FEW { return !has_name(params, name) }
+    if names.is_empty() {
+        for param in params { let _ = names.insert(lowercase(param.name.clone())) }
+    }
+    names.insert(lowercase(name.clone()))
+}
+
+/// Whether `name` is `base64` in any case.
+priv fn is_base64(name: [u8]) -> bool {
+    if name.len() != 6 { return false }
+    for i in 0..6 {
+        if std.text.ascii_lower(name[i]) != b"base64"[i] { return false }
+    }
+    true
+}
+
+priv fn has_upper(token: str) -> bool {
+    let bytes: [u8] = token
+    for b in bytes {
+        if std.text.is_ascii_upper(b) { return true }
+    }
+    false
+}
+
+priv fn push_lower(mut out: str, token: str) {
+    if has_upper(token) { out.push(std.text.ascii_lower_str(token)) } else { out.push(token) }
+}
+
+/// Everything between `from` and the comma. `end` is the end of the URL.
+priv fn parse_head(url: str, from: u64, end: u64) -> Head fails { ParseError } {
+    let bytes: [u8] = url
+    let comma = std.bytes.find_byte2(bytes, from, end, ',', '#')
+    if comma == end || bytes[comma] == '#' { fail .MissingComma }
+    if comma - from > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
+    let head = serialize_head(bytes[from..comma])
+    let text = strip_base64(head)
+    let (media_type, params) = if text.starts_with(";") {
+        parse_media_type("text/plain$text")
+    } else {
+        parse_media_type(text)
+    } ?? ("text/plain", [Param { name: "charset", value: "US-ASCII" }])
+    Head { media_type, params, base64: text.len() < head.len(), end: comma }
+}
+
+/// `head` trimmed, without tabs and line breaks, and with the characters escaped that a URL parser
+/// escapes. The result has only characters from space to `~`.
 priv fn serialize_head(head: [u8]) -> str {
-    let out = ""
+    let out = std.text.with_capacity(head.len())
     let in_query = false
     let at = skip_breaks(head, 0)
     while at < head.len() {
@@ -235,39 +358,51 @@ priv fn strip_base64(head: str) -> view str {
     rest.trim_end_view()
 }
 
-/// The type with its subtype, and the parameters. `text` must come from `serialize_head`.
+/// The type with its subtype, and the parameters. `text` has only characters from space to `~`.
 priv fn parse_media_type(text: str) -> Option<(str, Vec<Param>)> {
-    let end = text.len()
-    let at = std.text.find_byte_in(text, 0, end, ';')
-    let essence = text[..at].trim_end()
-    let slash = std.text.find_byte_in(essence, 0, essence.len(), '/')
-    if slash == essence.len() || !is_token(essence[..slash]) || !is_token(essence[slash + 1..]) { return .None }
+    let bytes: [u8] = text
+    let end = bytes.len()
+    let slash = token_end(bytes, 0)
+    if slash == 0 || slash == end || bytes[slash] != '/' { return .None }
+    let at = token_end(bytes, slash + 1)
+    if at == slash + 1 { return .None }
+    let essence = lowercase(text[..at].clone())
+    while at < end && bytes[at] == ' ' { at += 1 }
+    if at < end && bytes[at] != ';' { return .None }
 
     let params: Vec<Param> = []
+    let names = std.BTreeSet.new<str>()
     while at < end {
         // `at` is at a `;`.
-        let start = text.skip_bytes(at + 1, { b => b == ' ' })
-        at = text.skip_bytes(start, { b => b != ';' && b != '=' })
-        let name = std.text.ascii_lower_str(text[start..at].clone())
-        if at == end || text.byte(at) == ';' { continue }
+        let start = at + 1
+        while start < end && bytes[start] == ' ' { start += 1 }
+        let stop = token_end(bytes, start)
+        at = stop
+        while at < end && bytes[at] != ';' && bytes[at] != '=' { at += 1 }
+        if at == end || bytes[at] == ';' { continue }
+        let valid = at == stop && stop > start
         at += 1
-        let quoted = at < end && text.byte(at) == '"'
+        let quoted = at < end && bytes[at] == '"'
         let value = ""
         if quoted {
             value = parse_quoted(text, mut at)
-            at = std.text.find_byte_in(text, at, end, ';')
+            at = std.bytes.find_byte(bytes, at, end, ';')
         } else {
-            let stop = std.text.find_byte_in(text, at, end, ';')
-            value = text[at..stop].trim_end()
-            at = stop
+            let from = at
+            at = std.bytes.find_byte(bytes, at, end, ';')
+            let raw: view str = text[from..at]
+            value = raw.trim_end()
         }
         // Any character of `text` is allowed in a value.
-        if (quoted || !value.is_empty()) && is_token(name) && !params.any({ p => p.name == name }) {
-            params.push(Param { name, value })
+        let name: view str = text[start..stop]
+        if valid && (quoted || !value.is_empty()) && is_new_name(params, name, mut names) {
+            params.push(Param { name: lowercase(name.to_owned()), value })
         }
     }
-    .Some((std.text.ascii_lower_str(essence), params))
+    .Some((essence, params))
 }
+
+priv fn lowercase(move token: str) -> str { if has_upper(token) { std.text.ascii_lower_str(token) } else { token } }
 
 /// Reads the quoted string that starts at `at`, and moves `at` to the closing quote. If that is
 /// missing, the string goes up to the end.
@@ -282,118 +417,341 @@ priv fn parse_quoted(text: str, mut at: u64) -> str {
     out
 }
 
-/// Whether `s` is a token of HTTP, the form of types, subtypes and parameter names.
+/// The characters of a token that keep their meaning in a URL. The form of types, subtypes and
+/// parameter names in HTTP also has `#`, but in a URL it starts the fragment.
+priv const TOKEN: [bool; 256] = token_characters()
+
+priv fn token_characters() -> [bool; 256] {
+    let out: [bool; 256] = [false; 256]
+    for i in 0..256 { out[i] = std.text.is_ascii_alnum(i.to_u8()) }
+    for b in b"!$%&'*+-.^_`|~" { out[b.to_u64()] = true }
+    out
+}
+
+/// The first position from `from` that is not a character of a token.
+@inline(always)
+priv fn token_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && TOKEN[bytes[at].to_u64()] { at += 1 }
+    at
+}
+
+/// Whether `s` is a token of HTTP, with or without `#`.
 priv fn is_token(s: str) -> bool {
-    for i in 0..s.len() {
-        match s.byte(i) {
-            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => {}
-            b => if !std.text.is_ascii_alnum(b) { return false }
-        }
+    let bytes: [u8] = s
+    for b in bytes {
+        if b != '#' && !TOKEN[b.to_u64()] { return false }
     }
     !s.is_empty()
 }
 
-/// Whether `s` is a token that keeps its meaning in a URL. A `#` would start the fragment.
-priv fn is_url_token(s: str) -> bool { is_token(s) && !s.contains("#") }
+/// Whether `s` is a token that keeps its meaning in a URL.
+priv fn is_url_token(s: str) -> bool { !s.is_empty() && token_end(s, 0) == s.len() }
 
-/// The bytes that a text body can't take from the URL as they are.
-priv const NOT_TEXT: std.bytes.ByteSet = std.bytes.ByteSet.of(b"%\t\n\r")
+/// The bytes that `std.enc.percent_decode_bytes` can't handle in a text body.
+priv const NOT_TEXT: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\t\n\r#")
 
-/// The same for a base64 body, which loses all whitespace.
-priv const NOT_BASE64: std.bytes.ByteSet = std.bytes.ByteSet.of(b"%\t\n\r\x0c ")
+/// The bytes that `copy_clean` can't copy in a text body.
+priv const NOT_COPY: std.bytes.ByteSet = std.bytes.ByteSet.of(b"%\t\n\r#")
 
-@derive(Copy, Eq)
-priv enum Space {
-    Keep
-    Drop
-}
-
-/// The decoded byte at `at`, and the position after it.
-priv fn next_byte(bytes: [u8], at: u64) -> (u8, u64) {
-    let b = bytes[at]
-    if b == '%' {
-        let high = skip_breaks(bytes, at + 1)
-        let low = skip_breaks(bytes, high + 1)
-        if low < bytes.len() && std.enc.hex_nibble(bytes[high]) is .Some(h) && std.enc.hex_nibble(bytes[low]) is .Some(l) {
-            return (h * 16 + l, low + 1)
-        }
+priv fn decode_text(url: [u8], from: u64) -> Vec<u8> {
+    let stop = NOT_TEXT.find_first(url, from) ?? url.len()
+    if stop == url.len() || url[stop] == '#' {
+        // It fails for a `%` without two hex digits.
+        if move (try std.enc.percent_decode_bytes(url[from..stop])) is .Ok(out) { return out }
     }
-    (b, at + 1)
+    decode_text_parts(url, from)
 }
 
-/// `body` without its escapes, tabs and line breaks. `.Drop` also removes the other whitespace.
-priv fn percent_decode(body: [u8], space: Space) -> Vec<u8> {
-    let special = if space == .Keep { NOT_TEXT } else { NOT_BASE64 }
-    let out: Vec<u8> = Vec.with_capacity(body.len())
-    let at: u64 = 0
-    while true {
-        // The search is slow to start, so it is only for longer runs.
-        let near = std.num.min(body.len(), at + 8)
-        while at < near && !special.contains(body[at]) {
-            out.push(body[at])
-            at += 1
-        }
-        if at == near {
-            let stop = special.find_first(body, at) ?? body.len()
-            out.push_bytes(body[at..stop])
-            at = stop
-        }
-        at = skip_breaks(body, at)
-        if at == body.len() { break }
-        let (b, next) = next_byte(body, at)
-        if space == .Keep || !std.text.is_ascii_space(b) { out.push(b) }
-        at = next
+/// `decode_text` for a body with tabs, line breaks or a `%` without two hex digits. The loops are faster
+/// in a function of their own.
+@inline(never)
+priv fn decode_text_parts(url: [u8], from: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let hits: [u16; 256] = [0; 256]
+    let _ = out.write_zeroed_u8(url.len() - from) { mut rest =>
+        copy_clean(url, Progress { at: from, used: 0 }, mut rest, mut hits, .Text).used
     }
     out
-}
-
-priv fn decode_text(body: [u8]) -> Vec<u8> {
-    // `std` is faster if there are many escapes. It keeps line breaks, and it fails for a `%` without
-    // two hex digits.
-    if std.bytes.find_byte3(body, 0, body.len(), '\t', '\n', '\r') == body.len() {
-        if move (try std.enc.percent_decode_bytes(body)) is .Ok(out) { return out }
-    }
-    percent_decode(body, .Keep)
 }
 
 /// The "forgiving-base64 decode" of the WHATWG Infra standard, for the body that starts at `from`.
 priv fn decode_base64(url: [u8], from: u64) -> Vec<u8> fails { ParseError } {
-    let body = url[from..]
-    let clean: Vec<u8> = []
-    let chars = body
-    // Most bodies need no copy.
-    if NOT_BASE64.contains_any(body) {
-        clean = percent_decode(body, .Drop)
-        chars = clean
-    }
-    if chars.len() % 4 == 0 {
-        for _ in 0..2 {
-            if chars.ends_with(b"=") { chars = chars[..chars.len() - 1] }
+    let out: Vec<u8> = []
+    // Most bodies have only base64, which needs no copy.
+    let chars = without_padding(url[from..])
+    let whole = chars.len() % 4 != 1
+    if !whole { chars = chars[..chars.len() - 1] }
+    if push_base64(chars, .Strict, mut out) && whole { return out }
+    decode_base64_parts(url, from, out)?
+}
+
+/// `decode_base64` for a body with whitespace, escapes or an error. `out` has the bytes before the
+/// first of these.
+@inline(never)
+priv fn decode_base64_parts(url: [u8], from: u64, move out: Vec<u8>) -> Vec<u8> fails { ParseError } {
+    // The base64 is copied to `clean` in parts that fit in the fastest cache.
+    out.truncate(out.len() / 3 * 3)
+    let done = Progress { at: skip_space(url, from + out.len() / 3 * 4), used: 0 }
+    let clean: [u8; 4352] = [0; 4352]
+    let hits: [u16; 256] = [0; 256]
+    let lines = true
+    // No wrong character is before this position.
+    let checked = done.at
+    while true {
+        let size = out.len()
+        let next = if lines { copy_lines(url, done, mut clean, mut hits) } else { done }
+        next = copy_clean(url, next, mut clean, mut hits, .Base64)
+        let used = next.used
+        let last = next.at == url.len() || url[next.at] == '#'
+        let ok = if last {
+            let chars = without_padding(clean[..used])
+            // It stops at a `=`, so the length is checked.
+            chars.len() % 4 != 1 && push_base64(chars, .Lenient, mut out) && out.len() - size == chars.len() * 3 / 4
+        } else {
+            // The last group stays, because it can have the padding.
+            used = (used - 1) / 4 * 4
+            // `copy_lines` does not check what it copies, and later nothing would know that it is wrong.
+            push_base64(clean[..used], .Strict, mut out) && !(lines && clean[used..next.used].any({ b => b <= '%' }))
+        }
+        if ok {
+            if last { return out }
+            checked = done.at
+            for i in used..next.used { clean[i - used] = clean[i] }
+            done = Progress { at: skip_space(url, next.at), used: next.used - used }
+        } else if lines {
+            // Perhaps a line has more than base64.
+            lines = false
+            out.truncate(size)
+        } else {
+            fail base64_error(url, checked)
         }
     }
-    let out = std.enc.base64_decode_vec_with(chars, .StandardNoPad, .Lenient) catch {
-        std.Malformed { at } => {
-            if at == chars.len() { fail .IncompleteBase64 }
-            fail .InvalidBase64(from + offset_of(body, at))
-        }
-    }
-    // `.Lenient` stops at the first `=`, but padding is allowed only at the end.
-    let pad = std.bytes.find_byte(chars, 0, chars.len(), '=')
-    if pad < chars.len() { fail .InvalidBase64(from + offset_of(body, pad)) }
     out
 }
 
-/// Where the base64 character number `index` is in `body`.
-priv fn offset_of(body: [u8], index: u64) -> u64 {
-    let left = index
-    let at: u64 = 0
-    while at < body.len() {
-        let (b, next) = next_byte(body, at)
-        if !std.text.is_ascii_space(b) {
-            if left == 0 { break }
-            left -= 1
+/// Decodes `chars` to the end of `out`. If it returns `false`, only a part was decoded.
+priv fn push_base64(chars: [u8], mode: std.enc.Base64Mode, mut out: Vec<u8>) -> bool {
+    (try std.enc.base64_decode_with(chars, .StandardNoPad, mode, mut out.items)).is_ok()
+}
+
+priv fn without_padding(chars: [u8]) -> [u8] from { chars } {
+    let end = chars.len()
+    if end % 4 == 0 && end > 0 && chars[end - 1] == '=' {
+        end -= if chars[end - 2] == '=' { 2 } else { 1 }
+    }
+    chars[..end]
+}
+
+@derive(Copy, Eq)
+priv enum Body {
+    /// Loses raw tabs and line breaks.
+    Text
+    /// Loses all whitespace.
+    Base64
+}
+
+/// How much of a body `copy_clean` handles at a time.
+priv const PART: u64 = 512
+
+/// If a part has more special bytes, `copy_clean` goes byte by byte.
+priv const DENSE: u64 = 128
+
+/// How far a body is copied: the next position in the URL, and the number of bytes in the copy.
+@derive(Copy)
+priv struct Progress {
+    at: u64
+    used: u64
+}
+
+/// Copies the body in `url` after `done` to `out`, decoded and without what a body loses. It stops at
+/// the end of the body, or if `out` can be full after the next part.
+@inline(always)
+priv fn copy_clean(url: [u8], done: Progress, mut out: [u8], mut hits: [u16], body: Body) -> Progress {
+    // In local variables the loop is much faster.
+    let at = done.at
+    let used = done.used
+    while at < url.len() {
+        at = skip_breaks(url, at)
+        let part = at
+        let to = std.num.min(url.len(), part + PART)
+        if out.len() - used < to - part { break }
+        // First the places of all special bytes, then the copies. In one loop, the processor could not
+        // predict the number of special bytes in a block.
+        let count = find_special(url, part, to, body, mut hits)
+        if count == 0 && body == .Text {
+            let stop = NOT_COPY.find_first(url, to) ?? url.len()
+            let _ = std.slice.copy_bytes(mut out[used..used + stop - at], url[at..stop])
+            used += stop - at
+            at = stop
+            continue
         }
+        if count > DENSE {
+            while at < to {
+                let raw = url[at]
+                if raw == '#' { return Progress { at, used } }
+                let (b, next) = next_byte(url, at)
+                at = next
+                if is_break(raw) || (body == .Base64 && is_space(b)) { continue }
+                out[used] = b
+                used += 1
+            }
+            continue
+        }
+        for i in 0..count {
+            let hit = part + hits[i].to_u64()
+            // It can be in an escape.
+            if hit < at { continue }
+            copy_run(url[at..], hit - at, mut out, used)
+            used += hit - at
+            let raw = url[hit]
+            if raw == '#' { return Progress { at: hit, used } }
+            let (b, next) = next_byte(url, hit)
+            at = next
+            if is_break(raw) || (body == .Base64 && is_space(b)) { continue }
+            out[used] = b
+            used += 1
+        }
+        if at < to {
+            copy_run(url[at..], to - at, mut out, used)
+            used += to - at
+            at = to
+        }
+    }
+    Progress { at, used }
+}
+
+/// Writes the offsets from `start` of the bytes in `url[start..to]` that need a look to `hits`, and
+/// returns their number. It stops after more than `DENSE`, so `hits` needs room for `DENSE + 64`.
+@inline(always)
+priv fn find_special(url: [u8], start: u64, to: u64, body: Body, mut hits: [u16]) -> u64 {
+    let count: u64 = 0
+    let from = start
+    while from < to {
+        let block = std.simd.u8x64.load_tail(url, from, '~')
+        let special = if body == .Base64 {
+            // No byte up to `%` is base64.
+            (block <= '%').bitmask()
+        } else {
+            ((block <= '\r') | (block == '%') | (block == '#')).bitmask()
+        }
+        let end = count + special.popcount()
+        while true {
+            // More than there are, because a fixed number is faster.
+            for k in 0..4 {
+                hits[count + k] = (from - start + special.trailing_zeros()).to_u16()
+                special = special.clear_lowest()
+            }
+            count += 4
+            if special == 0 { break }
+        }
+        count = end
+        if count > DENSE { break }
+        from += 64
+    }
+    count
+}
+
+/// Copies the first `len` bytes of `from` to `out[at..]`. What follows them in `out` can change too.
+@inline(always)
+priv fn copy_run(from: [u8], len: u64, mut out: [u8], at: u64) {
+    if from.len() >= len + 64 && out.len() - at >= len + 64 {
+        // A fixed size is faster than the exact one.
+        let i: u64 = 0
+        while true {
+            std.simd.u8x64.store(std.simd.u8x64.load(from, i), mut out, at + i)
+            i += 64
+            if i >= len { break }
+        }
+    } else {
+        let _ = std.slice.copy_bytes(mut out[at..at + len], from[..len])
+    }
+}
+
+/// `copy_clean` for lines of the same length with the same whitespace between them. It does not look
+/// for special bytes in the lines, because the decoder refuses them.
+@inline(always)
+priv fn copy_lines(url: [u8], done: Progress, mut out: [u8], mut hits: [u16]) -> Progress {
+    let at = done.at
+    let used = done.used
+    let to = std.num.min(url.len(), at + 256)
+    let line = if find_special(url, at, to, .Base64, mut hits) > 0 { hits[0].to_u64() } else { 0 }
+    let gap = skip_space(url, at + line) - at - line
+    if gap > 0 && gap <= 8 && url.len() - at >= line + 8 {
+        // The gap as a number.
+        let shift = 64 - gap * 8
+        let want = std.bytes.load_u64_le(url, at + line) << shift
+        while url.len() - at >= line + 64 && out.len() - used >= line + 64 && std.bytes.load_u64_le(url, at + line) << shift == want {
+            copy_run(url[at..], line, mut out, used)
+            used += line
+            at += line + gap
+        }
+    }
+    Progress { at, used }
+}
+
+/// The first position from `from` without whitespace. The whitespace can be escaped.
+@inline(never)
+priv fn skip_space(url: [u8], from: u64) -> u64 {
+    let at = from
+    while true {
+        at = skip_breaks(url, at)
+        while at < url.len() && is_space(url[at]) { at += 1 }
+        if at == url.len() || url[at] != '%' { break }
+        let (b, next) = next_byte(url, at)
+        if !is_space(b) { break }
         at = next
     }
     at
+}
+
+/// The decoded byte at `at`, and the position after it.
+@inline(always)
+priv fn next_byte(url: [u8], at: u64) -> (u8, u64) {
+    if url[at] != '%' { return (url[at], at + 1) }
+    if url.len() - at > 2 {
+        let high = nibble(url[at + 1])
+        let low = nibble(url[at + 2])
+        if high | low < 16 { return (high << 4 | low, at + 3) }
+    }
+    if url.len() - at > 2 && !is_break(url[at + 1]) && !is_break(url[at + 2]) { return ('%', at + 1) }
+    split_escape(url, at)
+}
+
+/// `next_byte` for a `%` without two hex digits after it. Tabs and line breaks can be between them.
+@cold
+priv fn split_escape(url: [u8], at: u64) -> (u8, u64) {
+    let first = skip_breaks(url, at + 1)
+    if first < url.len() && nibble(url[first]) < 16 {
+        let second = skip_breaks(url, first + 1)
+        if second < url.len() && nibble(url[second]) < 16 {
+            return (nibble(url[first]) << 4 | nibble(url[second]), second + 1)
+        }
+    }
+    ('%', at + 1)
+}
+
+/// The value of a hex digit, or 255.
+priv fn nibble(b: u8) -> u8 { std.enc.HEX_VALUES[b.to_u64()] }
+
+/// Why the base64 from `from` on can't be decoded. No whitespace is at `from`.
+@cold
+priv fn base64_error(url: [u8], from: u64) -> ParseError {
+    let padding: u64 = 0
+    let first_padding: u64 = 0
+    let at = from
+    while at < url.len() && url[at] != '#' {
+        let (b, next) = next_byte(url, at)
+        if b == '=' {
+            if padding == 0 { first_padding = at }
+            padding += 1
+            if padding > 2 { break }
+        } else if padding > 0 {
+            break
+        } else if !(std.text.is_ascii_alnum(b) || b == '+' || b == '/') {
+            return .InvalidBase64(at)
+        }
+        at = skip_space(url, next)
+    }
+    if padding > 0 { .InvalidBase64(first_padding) } else { .IncompleteBase64 }
 }

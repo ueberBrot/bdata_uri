@@ -68,7 +68,7 @@ RFC 2397 has other rules. For example, it allows percent escapes in parameter va
 | `InvalidBase64 { at }` | At the byte offset `at` in the URL is a character that is not base64, or the first `=` of wrong padding. |
 | `IncompleteBase64` | The base64 ends after the first character of a group of 4. |
 
-`"$e"` is a message that says what is wrong and what is allowed. It never contains text from the URL. The memory that `parse` uses is at most about twice the length of the URL, plus a fixed amount. Base64 without whitespace and escapes needs memory only for the result.
+`"$e"` is a message that says what is wrong and what is allowed. It never contains text from the URL. The memory that `parse` uses is at most about the length of the URL, plus a fixed amount.
 
 ## Build a URL
 
