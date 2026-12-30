@@ -347,9 +347,9 @@ test "parse returns what build got" {
         let expected = Content {
             media_type: std.text.ascii_lower_str(media_type)
             params: [Param { name: std.text.ascii_lower_str(p.name), value: p.value.clone() } for p in params]
-            body: body.clone()
+            body
         }
-        let .Ok(url) = try build(media_type, body, params) else { return false }
+        let .Ok(url) = try build(media_type, expected.body, params) else { return false }
         (try parse(url)).ok() == .Some(move expected)
     }
 }
