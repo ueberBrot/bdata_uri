@@ -470,7 +470,7 @@ priv fn any_base64(mut t: std.Tape) -> str {
 priv fn any_body(mut t: std.Tape) -> str {
     if t.bool() { return any_base64(mut t) }
     any_run(mut t, 8, [
-        "aGk", "x", ",", " ", "%", "%4", "%41", "%c3%A9", "%0a", "%3D", "%zz", "+", "?",
+        "aGk", "x", ",", " ", "%", "%4", "%41", "%4\n1", "%c3%A9", "%0a", "%3D", "%zz", "+", "?",
         "é", "€", "𝄞", "\"", "\0", "\u{7f}",
     ])
 }
@@ -505,7 +505,7 @@ priv fn classes_of(url: str, result: Result<(Content, str), ParseError>) -> Vec<
             out.push(if content_type == "text/plain;charset=US-ASCII" { "no media type" } else { "a media type" })
             if c.params.len() > 1 { out.push("several parameters") }
             if content_type.contains("\"") { out.push("a quoted value") }
-            if url.contains("%\n") || url.contains("%4\n") { out.push("a split escape") }
+            if url.contains("%4\n1") { out.push("a split escape") }
             if url.contains("𝄞") { out.push("a character of 4 bytes") }
             if url.contains("?") { out.push("a query") }
         }
