@@ -166,20 +166,20 @@ pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { B
     if slash == media_type.len() || !is_url_token(media_type[..slash]) || !is_url_token(media_type[slash + 1..]) {
         fail .InvalidMediaType
     }
+    if media_type.len() + ";base64".len() > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
     let head = std.text.ascii_lower_str(media_type)
     let names = std.BTreeSet.new<str>()
     for i in 0..params.len() {
-        // Checked here too, so that a long list does not cost more than the limit.
-        if head.len() + ";base64".len() > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
+        // Checked before anything is copied, so that long parameters do not cost more than the limit.
+        let len = head.len() + params[i].name.len() + params[i].value.len() + ";=;base64".len()
+        if len > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
         let name = std.text.ascii_lower_str(params[i].name)
         if !is_url_token(name) { fail .InvalidParamName(i) }
         if !is_url_token(params[i].value) { fail .InvalidParamValue(i) }
         head.push(";$name=${params[i].value}")
         if !names.insert(name) { fail .DuplicateParam(i) }
     }
-    head.push(";base64")
-    if head.len() > MAX_MEDIA_TYPE { fail .MediaTypeTooLong }
-    let url = "data:$head,"
+    let url = "data:$head;base64,"
     std.enc.push_base64(mut url, body, body.len(), .Standard)
     url
 }

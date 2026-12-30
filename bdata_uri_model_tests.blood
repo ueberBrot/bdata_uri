@@ -202,9 +202,12 @@ priv fn model_build(media_type: str, body: [u8], params: [Param]) -> str fails {
     if at == media_type.len() || !only(kind, URL_TOKEN) || !only(media_type[at + 1..], URL_TOKEN) {
         fail .InvalidMediaType
     }
+    // The limit counts `;base64`, and `;` and `=` for each parameter.
+    if media_type.len() + 7 > 8192 { fail .MediaTypeTooLong }
     let head = std.text.ascii_lower_str(media_type)
     let names: Vec<str> = []
     for i in 0..params.len() {
+        if head.len() + params[i].name.len() + params[i].value.len() + 9 > 8192 { fail .MediaTypeTooLong }
         let name = std.text.ascii_lower_str(params[i].name)
         let value: view str = params[i].value
         if !only(name, URL_TOKEN) { fail .InvalidParamName(i) }
@@ -213,9 +216,7 @@ priv fn model_build(media_type: str, body: [u8], params: [Param]) -> str fails {
         head.push(";$name=$value")
         names.push(name)
     }
-    head.push(";base64")
-    if head.len() > 8192 { fail .MediaTypeTooLong }
-    "data:$head,${model_base64(body)}"
+    "data:$head;base64,${model_base64(body)}"
 }
 
 /// RFC 4648, section 4.
@@ -729,9 +730,25 @@ test "build writes at most 8192 bytes between the scheme and the comma" {
     }
 }
 
-test "build stops at the parameter that is too long" {
-    let params: Vec<Param> = [Param { name: "p$i", value: std.text.repeat("v", 100_000) } for i in 0..20]
-    let before = std.perf.heap_bytes()
+test "build fails at a too long parameter before it looks at the next one" {
+    let params: Vec<Param> = [Param { name: "x", value: text_of_len(8192, "", "v", "") }, Param { name: "x", value: "v" }]
+    assert_build_like_model("a/b", b"", params)
     assert (try build("a/b", b"", params)).err() == .Some(.MediaTypeTooLong)
-    assert std.perf.heap_bytes() - before < 500_000
+}
+
+test "build does not copy a field that is too long" {
+    let long = std.text.repeat("v", 1_000_000)
+    let cases: Vec<(str, Vec<Param>)> = [
+        ("a/$long", []),
+        ("a/b", [Param { name: long.clone(), value: "1" }]),
+        ("a/b", [Param { name: "x", value: long.clone() }]),
+    ]
+    for case in cases {
+        let (media_type, params) = case
+        let before = std.perf.heap_bytes()
+        let error = (try build(media_type, b"", params)).err()
+        let copied = std.perf.heap_bytes() - before
+        assert error == .Some(.MediaTypeTooLong)
+        std.test.assert_msg(copied < 1000, "$copied bytes")
+    }
 }
