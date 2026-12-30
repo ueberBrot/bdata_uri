@@ -10,7 +10,7 @@ A Blood library that reads a `data:` URL into its media type and bytes, and buil
 ## Install
 
 ```sh
-blood pkg add github:ueberBrot/bdata_uri@v0.0.1
+blood pkg add github:ueberBrot/bdata_uri@v0.0.2
 ```
 
 You need Blood 0.0.28. The library has no dependencies and needs no capabilities. It is tested on macOS and Linux, but not on Windows.
