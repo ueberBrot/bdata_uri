@@ -61,7 +61,7 @@ pub fn Content.content_type(c: Content) -> str
 It differs from browsers in two cases:
 
 - More than 8192 bytes between `data:` and the comma fail. This limits what an untrusted URL can cost.
-- For `data:/` URLs, browsers resolve path segments such as `..`. With `data://`, they also parse the host and port. `parse` skips those steps, so it keeps `/x/../y` in `data:/,/x/../y` and accepts `data://test:test/,X`, which browsers reject.
+- For `data:/` URLs, browsers resolve path segments such as `..` and write spaces as `%20`. With `data://`, they also parse the host and port. `parse` skips those steps. So it keeps `/x/../y` in `data:/,/x/../y`, decodes the base64 in `data:/;base64 ,aGk=`, which is text in browsers, and accepts `data://test:test/,X`, which browsers reject.
 
 `content_type` returns the media type with its parameters, as in a `Content-Type` header. It does not check fields that you set yourself.
 
