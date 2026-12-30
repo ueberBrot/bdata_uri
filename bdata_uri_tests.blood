@@ -165,17 +165,23 @@ test "base64 with a single character in the last group fails" {
     }
 }
 
-test "a base64 error names its place in the URL" {
-    assert read("data:;base64,a-b").contains("at byte 14")
-}
-
-test "a parameter error names its index" {
-    let cases: Vec<(BuildError, str)> = [
-        (.InvalidParamName(2), "params[2]"),
-        (.InvalidParamValue(3), "params[3]"),
-        (.DuplicateParam(1), "params[1]"),
+test "each error has its own message" {
+    let parse_errors: Vec<(ParseError, str)> = [
+        (.NotDataUrl, "not a data URL"),
+        (.MissingComma, "no comma"),
+        (.MediaTypeTooLong, "too long before the comma"),
+        (.InvalidBase64(14), "invalid base64 at byte 14"),
+        (.IncompleteBase64, "incomplete base64"),
     ]
-    for case in cases { assert "${case.0}".contains(case.1) }
+    for case in parse_errors { assert "${case.0}".contains(case.1) }
+    let build_errors: Vec<(BuildError, str)> = [
+        (.InvalidMediaType, "invalid media type"),
+        (.InvalidParamName(2), "invalid name in params[2]"),
+        (.InvalidParamValue(3), "invalid value in params[3]"),
+        (.DuplicateParam(1), "params[1] has the name of an earlier"),
+        (.MediaTypeTooLong, "parameters too long"),
+    ]
+    for case in build_errors { assert "${case.0}".contains(case.1) }
 }
 
 test "base64 can lack padding and contain whitespace" {
