@@ -201,7 +201,7 @@ priv fn serialize_head(head: str) -> str {
     if PLAIN_HEAD.find_first_not(head, 0).is_none() { return head.trim() }
     // After the `x`, a `/` does not start a host or a path. Such a URL is always valid. The comma keeps
     // spaces at the end, which can be escaped.
-    let url = std.url.parse("data:x$head,") catch { std.Malformed => return "" }
+    let url = std.url.parse("data:x$head,") catch { std.Malformed => { assert false; return "" } }
     url.text["data:x".len()..url.text.len() - 1].trim()
 }
 
