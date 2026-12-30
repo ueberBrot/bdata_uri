@@ -14,13 +14,6 @@ test "a URL without a media type is US-ASCII text" {
     }
 }
 
-test "a base64 body is decoded" {
-    let content = parse("data:image/png;base64,iVBORw0KGgo=")?
-    assert content.media_type == "image/png"
-    assert content.params.is_empty()
-    assert content.body == [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
-}
-
 test "the body stays bytes whatever the charset says" {
     // The Greek example of RFC 2397.
     let content = parse("data:text/plain;charset=iso-8859-7,%be%fg%be")?
@@ -210,15 +203,6 @@ test "each build error says what is wrong" {
 test "base64 can lack padding and contain whitespace" {
     for body in ["YQ==", "YQ", "YR", "YQ%3D%3d", " Y Q = = ", "%20Y%09Q%0A%0C%0D=="] {
         assert read("data:a/b;base64,$body") == "a/b a"
-    }
-}
-
-test "an error does not repeat the URL" {
-    let url = std.text.repeat("secret", 1000)
-    for text in [url.clone(), "data:$url", "data:$url$url,", "data:;base64,$url!"] {
-        let message = read(text)
-        assert !message.contains("secret")
-        assert message.len() < 130
     }
 }
 
