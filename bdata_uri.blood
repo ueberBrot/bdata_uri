@@ -5,7 +5,7 @@
 namespace bdata_uri
 
 /// The most bytes between `data:` and the comma. Without a limit, the parameters of an untrusted URL
-/// could take many times its size in memory, and too long to compare.
+/// could take many times its size in memory.
 priv const MAX_MEDIA_TYPE: u64 = 8192
 
 /// A media type parameter, such as `charset=utf-8`.
@@ -36,7 +36,8 @@ pub enum ParseError {
     /// More than 8192 bytes are between `data:` and the comma.
     MediaTypeTooLong
     /// The body has a character that is not base64, or its `=` padding has the wrong length or place.
-    /// `at` is the byte offset in the URL of that character, or of the first `=`.
+    /// `at` is the byte offset in the URL of that character, or of the first `=`. For an escape, it is
+    /// the offset of the `%`.
     InvalidBase64 { at: u64 }
     /// The base64 body ends after the first character of a group of 4, so part of it is missing.
     IncompleteBase64
@@ -156,7 +157,8 @@ pub fn Content.content_type(c: Content) -> str {
 /// `params` in lowercase. `parse` gets the same data back from the result.
 ///
 /// The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other
-/// characters fail, because browsers do not decode escapes in this part of the URL.
+/// characters fail, because browsers do not decode escapes in this part of the URL. `build` does not
+/// write quotes, so it refuses some values that `parse` can read.
 ///
 /// `build` accepts types that can run scripts, such as `text/html` and `image/svg+xml`.
 pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { BuildError } {
@@ -189,35 +191,18 @@ priv fn skip_breaks(bytes: [u8], from: u64) -> u64 {
     at
 }
 
-/// All that `serialize_head` keeps, except `?`, which changes what is escaped.
+/// The characters that a URL parser never escapes or removes between `data:` and the comma.
 priv const PLAIN_HEAD: std.bytes.ByteSet = std.bytes.ByteSet.range(' ', '>').union(std.bytes.ByteSet.range('@', '~'))
 
-/// The part before the comma, trimmed, with the characters escaped that a URL parser escapes. The
-/// result has only characters from space to `~`.
-priv fn serialize_head(text: str) -> str {
-    let head: [u8] = text
-    // Usual heads have nothing to escape.
-    if PLAIN_HEAD.find_first_not(head, 0).is_none() { return text.trim() }
-    let out = ""
-    let in_query = false
-    let at = skip_breaks(head, 0)
-    while at < head.len() {
-        let b = head[at]
-        at = skip_breaks(head, at + 1)
-        let escape = if in_query {
-            b == ' ' || b == '"' || b == '<' || b == '>'
-        } else {
-            b == ' ' && at < head.len() && head[at] == '?'
-        }
-        if escape || b < ' ' || b > '~' {
-            out.push("%")
-            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
-        } else {
-            std.text.push_byte(mut out, b)
-        }
-        if b == '?' { in_query = true }
-    }
-    out.trim()
+/// The part before the comma, trimmed, and with the escapes of a URL parser. The result has only
+/// characters from space to `~`.
+priv fn serialize_head(head: str) -> str {
+    // This skips the URL parser for usual heads, which makes small URLs about twice as fast.
+    if PLAIN_HEAD.find_first_not(head, 0).is_none() { return head.trim() }
+    // After the `x`, a `/` does not start a host or a path. Such a URL is always valid. The comma keeps
+    // spaces at the end, which can be escaped.
+    let url = std.url.parse("data:x$head,") catch { std.Malformed => return "" }
+    url.text["data:x".len()..url.text.len() - 1].trim()
 }
 
 /// `head` without a `;base64` at its end. There can be spaces before and after the `;`.
@@ -320,7 +305,7 @@ priv fn next_byte(body: [u8], at: u64) -> (u8, u64) {
     (body[at], at + 1)
 }
 
-/// The whitespace that a base64 body can have anywhere.
+/// The whitespace that a base64 body can have anywhere: `std.text.is_ascii_space`, as a set to search.
 priv const SPACE: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\t\n\x0c\r ")
 priv const SPACE_OR_ESCAPE: std.bytes.ByteSet = SPACE.union(std.bytes.ByteSet.of(b"%"))
 

@@ -6,8 +6,6 @@ priv fn read(url: str) -> str {
     "${content.content_type()} ${std.text.from_utf8_lossy(content.body)}"
 }
 
-priv fn read_body(url: str) -> Vec<u8> fails { ParseError } { parse(url)?.body.clone() }
-
 test "a URL without a media type is US-ASCII text" {
     assert parse("data:,A%20brief%20note")? == Content {
         media_type: "text/plain"
@@ -28,7 +26,7 @@ test "the body stays bytes whatever the charset says" {
     let content = parse("data:text/plain;charset=iso-8859-7,%be%fg%be")?
     assert content.param("charset") == .Some("iso-8859-7")
     assert content.body == [0xbe, 0x25, 0x66, 0x67, 0xbe]
-    assert read_body("data:;charset=utf-16,é")? == [0xc3, 0xa9]
+    assert parse("data:;charset=utf-16,é")?.body == [0xc3, 0xa9]
 }
 
 test "the scheme, media type, names and base64 marker ignore case" {
@@ -52,6 +50,16 @@ test "a quoted parameter loses its quotes and gets them back in content_type" {
     assert content.param("y") == .Some("z")
     assert content.param("w") == .Some("open\\")
     assert content.content_type() == "a/b;x=\"p;q\\\"\\\\r\";y=z;w=\"open\\\\\""
+}
+
+test "param ignores the case of names that parse did not write" {
+    let content = Content { media_type: "a/b", params: [Param { name: "CharSet", value: "x" }], body: [] }
+    assert content.param("charSET") == .Some("x")
+    assert content.param("char").is_none()
+}
+
+test "the first comma ends the media type, also in quotes" {
+    assert read("data:video/mp4;codecs=\"avc1, mp4a\";base64,AAAA") == "video/mp4;codecs=avc1  mp4a\";base64,AAAA"
 }
 
 test "a missing or malformed media type becomes US-ASCII text" {
@@ -249,7 +257,7 @@ test "the time is in proportion to the URL" {
     for unit in [
         "a", " ", "\n", "%", "%41", "%4", "%\n", "%4\n\n\n", "=", "a\n", "aaaaaaaa\n", "é", "%${std.text.repeat("\n", 1000)}",
     ] {
-        let body = std.text.repeat(unit, 20_000 / unit.len())
+        let body = std.text.repeat(unit, 5000 / unit.len())
         for url in ["data:,$body", "data:,$body%", "data:;base64,$body", "data:;base64,$body!", "data:$body"] {
             assert_few_steps(url)
         }

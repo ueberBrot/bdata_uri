@@ -45,6 +45,7 @@ pub fn Content.content_type(c: Content) -> str
 - Characters that a URL parser escapes are escaped in the media type and the parameters. For example, `é` becomes `%C3%A9` in a value.
 - A missing or malformed media type becomes `text/plain` with `charset=US-ASCII`. If only the type is missing, as in `data:;charset=utf-8,x`, it becomes `text/plain` and the parameters stay.
 - A malformed parameter is dropped. If a name occurs twice, the first one counts.
+- The first comma ends the media type, also inside quotes. In `data:video/mp4;codecs="avc1, mp4a",x` the body starts with ` mp4a`.
 - The body is base64 only if `;base64` is the last part before the comma. Otherwise it is percent-encoded text.
 - `body` contains bytes, and it can be empty. The library never converts it to another text encoding.
 - A `%` without two hex digits stays in the body. A `+` stays a `+`.
@@ -65,7 +66,7 @@ RFC 2397 has other rules. For example, it allows percent escapes in parameter va
 | `NotDataUrl` | The text does not start with `data:`. |
 | `MissingComma` | No comma comes before the end or the fragment. |
 | `MediaTypeTooLong` | More than 8192 bytes are between `data:` and the comma. |
-| `InvalidBase64 { at }` | At the byte offset `at` in the URL is a character that is not base64, or the first `=` of wrong padding. |
+| `InvalidBase64 { at }` | At the byte offset `at` in the URL is a character that is not base64, or the first `=` of wrong padding. For an escape, it is the place of the `%`. |
 | `IncompleteBase64` | The base64 ends after the first character of a group of 4. |
 
 `"$e"` is a message that says what is wrong and what is allowed. It never contains text from the URL. The memory that `parse` uses is at most about twice the length of the URL, plus a fixed amount.
@@ -78,7 +79,7 @@ pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { B
 
 Pass parameters separately, for example `[bdata_uri.Param { name: "charset", value: "utf-8" }]`. The body is always written as base64.
 
-- The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other characters fail, because browsers do not decode escapes in this part of the URL.
+- The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other characters fail, because browsers do not decode escapes in this part of the URL. `build` does not write quotes, so it refuses some values that `parse` can read.
 - An empty name or value fails too, and so does a name that occurs twice.
 - The limit of 8192 bytes applies here too. It includes `;base64`.
 - `BuildError` is `InvalidMediaType`, `InvalidParamName { index }`, `InvalidParamValue { index }`, `DuplicateParam { index }` or `MediaTypeTooLong`. `index` is the place in `params`.
