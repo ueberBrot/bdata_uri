@@ -1,6 +1,11 @@
 # bdata_uri
 
-A Blood library that reads a `data:` URL into its media type and bytes. It can also build a URL from a media type and bytes.
+A Blood library that reads a `data:` URL into its media type and bytes, and builds one from them.
+
+> [!WARNING]
+> **Do not use `bdata_uri` in production.**
+>
+> It is written in [Blood](https://github.com/anomalyco/blood), a new language that is not stable yet. The API can change without notice. Nobody has reviewed the security of Blood or `bdata_uri`.
 
 ## Install
 
@@ -8,11 +13,9 @@ A Blood library that reads a `data:` URL into its media type and bytes. It can a
 blood pkg add github:ueberBrot/bdata_uri@v0.0.1
 ```
 
-The library needs no capabilities and has no dependencies. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
+You need Blood 0.0.26. The library has no dependencies and needs no capabilities. It is tested on macOS and Linux, but not on Windows.
 
 ## Example
-
-This is [`examples/basic_tests.blood`](examples/basic_tests.blood).
 
 ```blood
 namespace examples.basic
@@ -33,43 +36,44 @@ test "build a data URL" {
 
 ```blood
 pub fn parse(url: str) -> Content fails { ParseError }
+
+pub struct Content {
+    pub media_type: str
+    pub params: Vec<Param>
+    pub body: Vec<u8>
+}
+
 pub fn Content.param(c: Content, name: str) -> Option<view str>
 pub fn Content.content_type(c: Content) -> str
 ```
 
-`Content` has the fields `media_type`, `params` and `body`. `content_type` returns the media type with its parameters, as in a `Content-Type` header.
+`parse` follows the [WHATWG Fetch standard](https://fetch.spec.whatwg.org/#data-url-processor), as browsers do:
 
-`parse` follows the [data: URL processor](https://fetch.spec.whatwg.org/#data-url-processor) of the WHATWG Fetch standard, as browsers do:
-
-- `media_type` and the parameter names are in lowercase. The values keep their case and lose their quotes.
-- Characters that a URL parser escapes are escaped in the media type and the parameters. For example, `é` becomes `%C3%A9` in a value.
-- A missing or malformed media type becomes `text/plain` with `charset=US-ASCII`. If only the type is missing, as in `data:;charset=utf-8,x`, it becomes `text/plain` and the parameters stay.
+- The media type and the parameter names are in lowercase. The values keep their case.
+- A missing or malformed media type becomes `text/plain;charset=US-ASCII`. If only the type is missing, as in `data:;charset=utf-8,x`, the parameters stay.
 - A malformed parameter is dropped. If a name occurs twice, the first one counts.
-- The first comma ends the media type, also inside quotes. In `data:video/mp4;codecs="avc1, mp4a",x` the body starts with ` mp4a`.
+- The first comma ends the media type, also inside quotes.
 - The body is base64 only if `;base64` is the last part before the comma. Otherwise it is percent-encoded text.
-- `body` contains bytes, and it can be empty. The library never converts it to another text encoding.
-- A `%` without two hex digits stays in the body. A `+` stays a `+`.
+- The body stays bytes. The `charset` does not change it.
 - Base64 can lack its `=` padding and can contain whitespace. The base64url characters `-` and `_` fail.
-- Spaces and control characters around the URL are ignored. So are tabs and line breaks anywhere in it, and the fragment (`#` and what follows).
+- Spaces and control characters around the URL, tabs and line breaks anywhere, and the `#fragment` are ignored.
 
-`parse` differs from the standard in two cases:
+It differs from browsers in two cases:
 
-- A URL with more than 8192 bytes between `data:` and the comma fails. This limits what an untrusted URL can cost.
-- A URL that starts with `data:/` has no valid media type. A browser reads the rest as a host or a path, so it can refuse the URL, escape spaces or remove parts such as `a/../`. `parse` treats it like any other malformed media type.
+- More than 8192 bytes between `data:` and the comma fail. This limits what an untrusted URL can cost.
+- The media type of a URL that starts with `data:/` is always malformed.
 
-RFC 2397 has other rules. For example, it allows percent escapes in parameter values. `parse` leaves them as they are, so `x=%2C` has the value `%2C`.
-
-### Errors
+`content_type` returns the media type with its parameters, as in a `Content-Type` header. It does not check fields that you set yourself.
 
 | `ParseError` | Cause |
 |---|---|
 | `NotDataUrl` | The text does not start with `data:`. |
-| `MissingComma` | No comma comes before the end or the fragment. |
+| `MissingComma` | There is no comma before the end or the fragment. |
 | `MediaTypeTooLong` | More than 8192 bytes are between `data:` and the comma. |
-| `InvalidBase64 { at }` | At the byte offset `at` in the URL is a character that is not base64, or the first `=` of wrong padding. For an escape, it is the place of the `%`. |
+| `InvalidBase64 { at }` | The character at byte `at` is not base64, or the `=` padding that starts there is wrong. |
 | `IncompleteBase64` | The base64 ends after the first character of a group of 4. |
 
-`"$e"` is a message that says what is wrong and what is allowed. It never contains text from the URL. The memory that `parse` uses is at most about twice the length of the URL, plus a fixed amount.
+The message of an error says how to fix it. It never contains text from the URL.
 
 ## Build a URL
 
@@ -77,14 +81,17 @@ RFC 2397 has other rules. For example, it allows percent escapes in parameter va
 pub fn build(media_type: str, body: [u8], params: [Param] = []) -> str fails { BuildError }
 ```
 
-Pass parameters separately, for example `[bdata_uri.Param { name: "charset", value: "utf-8" }]`. The body is always written as base64.
+The body is always base64. Pass parameters separately:
 
-- The media type, names and values can contain ASCII letters, digits and ``!$%&'*+-.^_`|~``. Other characters fail, because browsers do not decode escapes in this part of the URL. `build` does not write quotes, so it refuses some values that `parse` can read.
-- An empty name or value fails too, and so does a name that occurs twice.
-- The limit of 8192 bytes applies here too. It includes `;base64`.
-- `BuildError` is `InvalidMediaType`, `InvalidParamName { index }`, `InvalidParamValue { index }`, `DuplicateParam { index }` or `MediaTypeTooLong`. `index` is the place in `params`.
+```blood
+bdata_uri.build("text/plain", b"hi", [bdata_uri.Param { name: "charset", value: "utf-8" }])?
+```
 
-If the URL goes into an HTML page, consider `html.Url.from_data` from the official `html` package. It accepts only some image, font and audio types and WebAssembly, without parameters. `build` accepts every type, also those that can run scripts, such as `text/html` and `image/svg+xml`.
+- The type, names and values can have ASCII letters, digits and ``!$%&'*+-.^_`|~``.
+- A name can occur only once. Names and values cannot be empty.
+- The limit of 8192 bytes includes `;base64`.
+
+`build` accepts types that can run scripts, such as `text/html` and `image/svg+xml`. For a URL in an HTML page, use `html.Url.from_data` from Blood's `html` package. It accepts only WebAssembly and some image, font and audio types.
 
 ## License
 
