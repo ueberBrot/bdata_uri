@@ -1,5 +1,7 @@
 # bdata_uri
 
+[![BloodPkg](https://bloodpkg.org/badge/ueberbrot/bdata_uri.svg)](https://bloodpkg.org/pkg/ueberbrot/bdata_uri/)
+
 A Blood library that reads a `data:` URL into its media type and bytes, and builds one from them.
 
 > [!WARNING]
